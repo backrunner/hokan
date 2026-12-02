@@ -9,18 +9,26 @@
   const displayInstall = install.replace(' https:', ' \\\n  https:').replace(' | ', ' \\\n  | ');
   let copyStatus = 'Copy install command';
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let copyAttempt = 0;
   $: href = (path: string) => resolveLocalizedHref(path, context);
   async function copy() {
+    const attempt = ++copyAttempt;
     clearTimeout(timer);
+    let result: string;
     try {
       await navigator.clipboard.writeText(install);
-      copyStatus = 'Copied';
+      result = 'Copied';
     } catch {
-      copyStatus = 'Select the command to copy';
+      result = 'Select the command to copy';
     }
+    if (attempt !== copyAttempt) return;
+    copyStatus = result;
     timer = setTimeout(() => { copyStatus = 'Copy install command'; }, 4000);
   }
-  onDestroy(() => clearTimeout(timer));
+  onDestroy(() => {
+    copyAttempt++;
+    clearTimeout(timer);
+  });
 </script>
 
 <div class="hokan-landing">
@@ -45,11 +53,10 @@
     </div>
     <div class="section-content">
       <div class="install-panel">
-        <div class="install-heading"><span>Shell installer</span><button type="button" onclick={copy} aria-label={copyStatus}>{copyStatus === 'Copied' ? 'Copied' : 'Copy'}</button></div>
+        <div class="install-heading"><span>Shell installer</span><button type="button" onclick={copy} aria-label="Copy install command">Copy</button></div>
         <pre aria-label="Hokan installation command"><code>{displayInstall}</code></pre>
-        <span class="sr-only" role="status">{copyStatus === 'Copy install command' ? '' : copyStatus}</span>
       </div>
-      <p class="install-note">The installer sets up your shell without <code>sudo</code>. Open a new terminal, then run <code>hokan doctor</code> to check the integration.</p>
+      <p class="install-note"><span role="status">{copyStatus === 'Copy install command' ? '' : copyStatus}</span>{#if copyStatus === 'Copy install command'}The installer sets up your shell without <code>sudo</code>. Open a new terminal, then run <code>hokan doctor</code> to check the integration.{/if}</p>
       <div class="install-links">
         <a href={href('/docs/getting-started/install')}>Installation guide</a>
         <a href={href('/docs/getting-started/install#on-demand-mode')}>On-demand mode</a>

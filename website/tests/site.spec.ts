@@ -67,6 +67,30 @@ test('landing interactions preserve review and copy the complete installation co
   expect(errors).toEqual([]);
 });
 
+test('copy feedback follows the latest clipboard request', async ({ page }) => {
+  await page.addInitScript(() => {
+    const pending: Array<{ resolve: () => void; reject: () => void }> = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {
+        writeText: () => new Promise<void>((resolve, reject) => {
+          pending.push({ resolve, reject });
+        })
+      }
+    });
+    window.addEventListener('finish-test-copy', () => {
+      pending[1]?.resolve();
+      pending[0]?.reject();
+    });
+  });
+  await page.goto('/');
+  const button = page.getByRole('button', { name: 'Copy install command' });
+  await button.press('Enter');
+  await button.press('Enter');
+  await page.evaluate(() => window.dispatchEvent(new Event('finish-test-copy')));
+  await expect(page.locator('.install-note [role="status"]')).toHaveText('Copied');
+  await expect(button).toHaveAccessibleName('Copy install command');
+});
+
 test('documentation search, code copy and anchors work', async ({ page, context }, info) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.goto('/docs/getting-started/install/');
