@@ -128,7 +128,10 @@ impl PtyChild {
             .foreground_process_group()
             .or_else(|| self.shell_process_group())
             .ok_or_else(|| crate::Error::Pty("child process group is unavailable".into()))?;
-        nix::sys::signal::killpg(nix::unistd::Pid::from_raw(process_group), signal).map_err(nix_io)
+        match nix::sys::signal::killpg(nix::unistd::Pid::from_raw(process_group), signal) {
+            Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+            Err(error) => Err(nix_io(error)),
+        }
     }
 
     pub fn close_writer(&mut self) {

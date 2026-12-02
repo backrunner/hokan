@@ -1,11 +1,13 @@
 use std::{
     ffi::OsStr,
     io::{self, Read},
-    process::{Command, Stdio},
+    os::{fd::AsRawFd, unix::process::CommandExt},
+    process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
+use nix_compat::poll::{PollFd, PollFlags, poll};
 use wait_timeout::ChildExt;
 
 #[derive(Debug)]
@@ -50,51 +52,106 @@ where
         command.env("PATH", path);
     }
     command
+        .process_group(0)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child =
         retry_text_file_busy(timeout, || command.spawn()).map_err(|error| error.to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "probe stdout was unavailable".to_owned())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "probe stderr was unavailable".to_owned())?;
-    let stdout_join = thread::spawn(move || read_limited(stdout, max_output_bytes));
-    let stderr_join = thread::spawn(move || read_limited(stderr, max_output_bytes));
-
-    let status = match child
-        .wait_timeout(timeout.saturating_sub(started.elapsed()))
-        .map_err(|error| error.to_string())?
-    {
-        Some(status) => status,
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_join.join();
-            let _ = stderr_join.join();
-            return Err(format!(
-                "{} timed out after {} ms",
-                program.to_string_lossy(),
-                timeout.as_millis()
-            ));
+    let deadline = started + timeout;
+    let result = collect_output(&mut child, deadline, max_output_bytes);
+    match result {
+        Ok(Some(output)) => Ok(output),
+        outcome => {
+            // A probe can leave descendants holding either output pipe.
+            // The child has its own group, and has not been reaped yet.
+            if let Ok(pid) = i32::try_from(child.id()) {
+                let _ = nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+            let _ = child.wait_timeout(Duration::from_millis(100));
+            match outcome {
+                Err(error) => Err(error),
+                _ => Err(format!(
+                    "{} timed out after {} ms",
+                    program.to_string_lossy(),
+                    timeout.as_millis()
+                )),
+            }
         }
-    };
-    let stdout = stdout_join
-        .join()
-        .map_err(|_| "probe stdout reader panicked".to_owned())??;
-    let stderr = stderr_join
-        .join()
-        .map_err(|_| "probe stderr reader panicked".to_owned())??;
-    Ok(BoundedOutput {
+    }
+}
+
+fn collect_output(
+    child: &mut Child,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Result<Option<BoundedOutput>, String> {
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    while stdout.is_some() || stderr.is_some() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        let timeout_ms = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+        let interests = PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR;
+        let mut descriptors = [
+            PollFd::new(stdout.as_ref().map_or(-1, AsRawFd::as_raw_fd), interests),
+            PollFd::new(stderr.as_ref().map_or(-1, AsRawFd::as_raw_fd), interests),
+        ];
+        match poll(&mut descriptors, timeout_ms) {
+            Ok(0) | Err(nix_compat::errno::Errno::EINTR) => continue,
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        if descriptors[0]
+            .revents()
+            .is_some_and(|events| !events.is_empty())
+        {
+            read_pipe(&mut stdout, &mut stdout_bytes, max_bytes)?;
+        }
+        if descriptors[1]
+            .revents()
+            .is_some_and(|events| !events.is_empty())
+        {
+            read_pipe(&mut stderr, &mut stderr_bytes, max_bytes)?;
+        }
+    }
+    let status = child
+        .wait_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|error| error.to_string())?;
+    Ok(status.map(|status| BoundedOutput {
         status,
-        stdout,
-        stderr,
-    })
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    }))
+}
+
+fn read_pipe(
+    reader: &mut Option<impl Read>,
+    bytes: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), String> {
+    let Some(pipe) = reader else {
+        return Ok(());
+    };
+    let mut buffer = [0; 8192];
+    match pipe.read(&mut buffer) {
+        Ok(0) => *reader = None,
+        Ok(count) if count <= limit.saturating_sub(bytes.len()) => {
+            bytes.extend_from_slice(&buffer[..count]);
+        }
+        Ok(_) => return Err(format!("probe output exceeded {limit} bytes")),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    Ok(())
 }
 
 fn retry_text_file_busy<T>(
@@ -119,22 +176,6 @@ fn retry_text_file_busy<T>(
             result => return result,
         }
     }
-}
-
-fn read_limited(mut reader: impl Read, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    let limit = u64::try_from(max_bytes)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    reader
-        .by_ref()
-        .take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    if bytes.len() > max_bytes {
-        return Err(format!("probe output exceeded {max_bytes} bytes"));
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -183,6 +224,20 @@ mod tests {
             Some(nix::errno::Errno::ETXTBSY as i32)
         );
         assert!(started.elapsed() >= timeout);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn timeout_covers_pipes_inherited_by_a_descendant() {
+        let started = Instant::now();
+        let error = run_bounded(
+            "/bin/sh",
+            ["-c", "sleep 5 & printf ready"],
+            Duration::from_millis(100),
+            64,
+        )
+        .expect_err("descendant must not extend the timeout");
+        assert!(error.contains("timed out"));
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 

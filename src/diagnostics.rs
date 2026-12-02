@@ -34,20 +34,12 @@ impl DebugLog {
         if !config.enabled {
             return Ok(None);
         }
-        fs::create_dir_all(state_directory).map_err(|error| {
+        crate::local_file::private_directory(state_directory).map_err(|error| {
             crate::Error::Config(format!(
-                "cannot create state directory {}: {error}",
+                "cannot open state directory {}: {error}",
                 state_directory.display()
             ))
         })?;
-        fs::set_permissions(state_directory, fs::Permissions::from_mode(0o700)).map_err(
-            |error| {
-                crate::Error::Config(format!(
-                    "cannot secure state directory {}: {error}",
-                    state_directory.display()
-                ))
-            },
-        )?;
         let log = Self {
             path: state_directory.join(LOG_NAME),
             lock_path: state_directory.join(LOCK_NAME),
@@ -165,7 +157,11 @@ impl DebugLog {
 
     fn write_line(&self, line: &[u8]) -> crate::Result<()> {
         let lock = open_private(&self.lock_path, false)?;
-        lock.lock_exclusive()?;
+        match FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
         let result = (|| -> crate::Result<()> {
             let current_size = regular_file_size(&self.path)?;
             if current_size.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX))

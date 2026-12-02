@@ -319,7 +319,7 @@ impl SshConfigCache {
     /// deep (includes inside includes are ignored).
     fn hosts_from_config(&self, path: &Path) -> Arc<Vec<String>> {
         let mut hosts = (*self.hosts_from(path)).clone();
-        let Ok(text) = fs::read_to_string(path) else {
+        let Ok(text) = crate::local_file::read_regular_text(path, MAX_CONFIG_BYTES) else {
             return Arc::new(hosts);
         };
         let mut included_files = 0;
@@ -353,7 +353,7 @@ impl SshConfigCache {
             return hosts;
         }
         let hosts = Arc::new(
-            fs::read_to_string(path)
+            crate::local_file::read_regular_text(path, MAX_CONFIG_BYTES)
                 .map(|text| parse_config(&text).0)
                 .unwrap_or_default(),
         );

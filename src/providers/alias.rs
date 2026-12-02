@@ -201,13 +201,20 @@ impl AliasProvider {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if !basename.starts_with('.') && name.starts_with('.') {
+            if (!basename.starts_with('.') && name.starts_with('.'))
+                || name.chars().any(char::is_control)
+            {
                 continue;
             }
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            let metadata = entry.metadata().ok();
+            let metadata = if file_type.is_symlink() {
+                std::fs::metadata(entry.path())
+            } else {
+                entry.metadata()
+            }
+            .ok();
             if metadata.is_none() && !file_type.is_symlink() {
                 continue;
             }
@@ -218,8 +225,9 @@ impl AliasProvider {
                 SlotKind::File | SlotKind::Path => true,
                 SlotKind::Executable => {
                     is_dir
-                        || metadata
-                            .is_some_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+                        || metadata.is_some_and(|metadata| {
+                            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                        })
                 }
                 SlotKind::Process | SlotKind::Interface | SlotKind::Port | SlotKind::Value => false,
             };

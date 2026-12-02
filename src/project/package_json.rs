@@ -10,7 +10,7 @@ use std::{
 
 use serde::Deserialize;
 
-const MANIFEST_MAX_BYTES: u64 = 2 * 1024 * 1024;
+pub(super) const MANIFEST_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackageManifest {
@@ -24,6 +24,7 @@ struct FileFingerprint {
     inode: u64,
     length: u64,
     modified_ns: u128,
+    change_time: (i64, i64),
 }
 
 #[derive(Debug, Default)]
@@ -56,16 +57,7 @@ impl ProjectCache {
                 path.display()
             )));
         }
-        let fingerprint = FileFingerprint {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            length: metadata.len(),
-            modified_ns: metadata
-                .modified()
-                .ok()
-                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |duration| duration.as_nanos()),
-        };
+        let fingerprint = fingerprint_of(&metadata);
         if let Ok(cache) = self.manifests.lock()
             && let Some((cached_fingerprint, manifest)) = cache.get(&path)
             && *cached_fingerprint == fingerprint
@@ -73,41 +65,7 @@ impl ProjectCache {
             return Ok(Some(Arc::clone(manifest)));
         }
 
-        let mut file = fs::File::open(&path)?;
-        let opened = file.metadata()?;
-        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
-            return Err(crate::Error::Project(format!(
-                "{} changed while it was being opened",
-                path.display()
-            )));
-        }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        Read::by_ref(&mut file)
-            .take(MANIFEST_MAX_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MANIFEST_MAX_BYTES {
-            return Err(crate::Error::Project(format!(
-                "{} exceeds the 2 MiB manifest limit",
-                path.display()
-            )));
-        }
-        let final_metadata = file.metadata()?;
-        let final_fingerprint = FileFingerprint {
-            device: final_metadata.dev(),
-            inode: final_metadata.ino(),
-            length: final_metadata.len(),
-            modified_ns: final_metadata
-                .modified()
-                .ok()
-                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |duration| duration.as_nanos()),
-        };
-        if final_fingerprint != fingerprint {
-            return Err(crate::Error::Project(format!(
-                "{} changed while it was being read",
-                path.display()
-            )));
-        }
+        let bytes = read_manifest(&path, fingerprint)?;
         let parsed: PackageJson = serde_json::from_slice(&bytes).map_err(|error| {
             crate::Error::Project(format!("cannot parse {}: {error}", path.display()))
         })?;
@@ -133,23 +91,14 @@ impl ProjectCache {
         if !metadata.file_type().is_file() || metadata.len() > MANIFEST_MAX_BYTES {
             return Ok(None);
         }
-        let fingerprint = FileFingerprint {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            length: metadata.len(),
-            modified_ns: metadata
-                .modified()
-                .ok()
-                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |duration| duration.as_nanos()),
-        };
+        let fingerprint = fingerprint_of(&metadata);
         if let Ok(cache) = self.deno_manifests.lock()
             && let Some((cached_fingerprint, manifest)) = cache.get(&path)
             && *cached_fingerprint == fingerprint
         {
             return Ok(Some(Arc::clone(manifest)));
         }
-        let bytes = fs::read(&path)?;
+        let bytes = read_manifest(&path, fingerprint)?;
         let manifest = Arc::new(DenoManifest {
             path: path.clone(),
             tasks: parse_deno_tasks(&bytes),
@@ -161,6 +110,47 @@ impl ProjectCache {
         cache.insert(path, (fingerprint, Arc::clone(&manifest)));
         Ok(Some(manifest))
     }
+}
+
+fn fingerprint_of(metadata: &fs::Metadata) -> FileFingerprint {
+    FileFingerprint {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        length: metadata.len(),
+        modified_ns: metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_nanos()),
+        change_time: (metadata.ctime(), metadata.ctime_nsec()),
+    }
+}
+
+fn read_manifest(path: &Path, fingerprint: FileFingerprint) -> crate::Result<Vec<u8>> {
+    let mut file = crate::local_file::open_regular(path)?;
+    let changed = || {
+        crate::Error::Project(format!(
+            "{} changed while it was being read",
+            path.display()
+        ))
+    };
+    if fingerprint_of(&file.metadata()?) != fingerprint {
+        return Err(changed());
+    }
+    let mut bytes = Vec::with_capacity(fingerprint.length as usize);
+    Read::by_ref(&mut file)
+        .take(MANIFEST_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MANIFEST_MAX_BYTES {
+        return Err(crate::Error::Project(format!(
+            "{} exceeds the 2 MiB manifest limit",
+            path.display()
+        )));
+    }
+    if fingerprint_of(&file.metadata()?) != fingerprint {
+        return Err(changed());
+    }
+    Ok(bytes)
 }
 
 /// `tasks` from a deno.json(c) body. JSONC line comments (`// …`) are

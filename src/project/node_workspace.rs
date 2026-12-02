@@ -14,6 +14,8 @@ use std::{
 
 use globset::{GlobBuilder, GlobMatcher};
 
+use super::package_json::MANIFEST_MAX_BYTES;
+
 const MEMBER_GLOBS_MAX: usize = 64;
 const MEMBERS_MAX: usize = 256;
 const DIRECTORIES_MAX: usize = 8192;
@@ -80,7 +82,7 @@ pub fn discover_node_workspace(cwd: &Path) -> Option<NodeWorkspace> {
 fn workspace_globs(root: &Path) -> Option<Vec<String>> {
     let pnpm_yaml = root.join("pnpm-workspace.yaml");
     if pnpm_yaml.is_file()
-        && let Ok(text) = fs::read_to_string(&pnpm_yaml)
+        && let Ok(text) = crate::local_file::read_regular_text(&pnpm_yaml, MANIFEST_MAX_BYTES)
     {
         let globs = parse_pnpm_workspace_globs(&text);
         if !globs.is_empty() {
@@ -88,7 +90,7 @@ fn workspace_globs(root: &Path) -> Option<Vec<String>> {
         }
     }
     let manifest = root.join("package.json");
-    let text = fs::read_to_string(manifest).ok()?;
+    let text = crate::local_file::read_regular_text(&manifest, MANIFEST_MAX_BYTES).ok()?;
     parse_json_workspaces(&text)
 }
 
@@ -380,7 +382,7 @@ fn finish_members(mut members: Vec<WorkspaceMember>) -> Vec<WorkspaceMember> {
 
 fn load_member(directory: &Path) -> Option<WorkspaceMember> {
     let manifest = directory.join("package.json");
-    let text = fs::read_to_string(manifest).ok()?;
+    let text = crate::local_file::read_regular_text(&manifest, MANIFEST_MAX_BYTES).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let name = value
         .get("name")

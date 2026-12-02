@@ -105,7 +105,7 @@ impl MakefileCache {
             return Ok(Some(Arc::clone(manifest)));
         }
 
-        let mut file = fs::File::open(&path)?;
+        let mut file = crate::local_file::open_regular(&path)?;
         let opened = file.metadata()?;
         if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
             return Err(crate::Error::Project(format!(

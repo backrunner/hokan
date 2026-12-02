@@ -29,5 +29,6 @@ pub fn history_now_ms() -> i64 {
 }
 
 mod error;
+mod local_file;
 
 pub use error::{Error, Result};

@@ -1173,7 +1173,7 @@ fn literal_pth_roots(site_directory: &Path) -> Vec<PathBuf> {
         {
             continue;
         }
-        let Ok(text) = fs::read_to_string(path) else {
+        let Ok(text) = crate::local_file::read_regular_text(&path, PTH_MAX_BYTES) else {
             continue;
         };
         for line in text.lines() {

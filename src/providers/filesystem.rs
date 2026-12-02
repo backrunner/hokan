@@ -120,18 +120,24 @@ impl CandidateProvider for FilesystemProvider {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if (!show_hidden && name.starts_with('.')) || name.contains(['\0', '\n', '\r']) {
+            if (!show_hidden && name.starts_with('.')) || name.chars().any(char::is_control) {
                 continue;
             }
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            let metadata = entry.metadata().ok();
+            // DirEntry metadata does not follow links. A symlink to a
+            // directory must still work with cd and directory continuation.
+            let metadata = if file_type.is_symlink() {
+                fs::metadata(&path)
+            } else {
+                entry.metadata()
+            }
+            .ok();
             if metadata.is_none() && !file_type.is_symlink() {
                 continue;
             }
-            let directory =
-                metadata.as_ref().is_some_and(fs::Metadata::is_dir) || file_type.is_dir();
+            let directory = metadata.as_ref().is_some_and(fs::Metadata::is_dir);
             if !slot_accepts(slot.kind, &path, directory) {
                 continue;
             }
@@ -1071,6 +1077,26 @@ mod tests {
                 "broken symlink leaked into {buffer:?}"
             );
         }
+    }
+
+    #[test]
+    fn directory_links_complete_as_directories_and_control_bytes_are_skipped() {
+        let directory = tempfile::tempdir().expect("directory");
+        fs::create_dir(directory.path().join("real")).expect("real directory");
+        fs::create_dir(directory.path().join("link\tcontrol")).expect("control directory");
+        symlink("real", directory.path().join("linked")).expect("directory link");
+        let output = provider(Arc::new(SpecRegistry::default())).complete(&context(
+            directory.path(),
+            "cd link",
+            1,
+        ));
+        let entries: Vec<_> = output
+            .candidates
+            .iter()
+            .map(|candidate| candidate.display.primary.as_str())
+            .collect();
+        assert!(entries.contains(&"linked/"));
+        assert!(entries.iter().all(|entry| !entry.contains('\t')));
     }
 
     fn provider(specs: Arc<SpecRegistry>) -> FilesystemProvider {

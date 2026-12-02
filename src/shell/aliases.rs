@@ -17,6 +17,7 @@ const MAX_ENTRIES: usize = 512;
 /// Multi-line function bodies are accumulated only up to this size.
 const FUNCTION_BODY_MAX_BYTES: usize = 4 * 1024;
 /// `source` includes are followed exactly one level deep.
+const MAX_RC_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_INCLUDE_DEPTH: usize = 1;
 
 type CachedAliases = HashMap<ShellKind, (Vec<Fingerprint>, Arc<ShellAliases>)>;
@@ -123,7 +124,7 @@ impl AliasCache {
 fn load_aliases(shell: ShellKind, files: &[PathBuf]) -> ShellAliases {
     let mut aliases = ShellAliases::default();
     for file in files {
-        let Ok(text) = fs::read_to_string(file) else {
+        let Ok(text) = crate::local_file::read_regular_text(file, MAX_RC_BYTES) else {
             continue;
         };
         parse_rc_text(shell, &text, &mut aliases);
@@ -182,7 +183,7 @@ fn rc_files(shell: ShellKind) -> Vec<PathBuf> {
         depth += 1;
         let mut next = Vec::new();
         for file in &frontier {
-            let Ok(text) = fs::read_to_string(file) else {
+            let Ok(text) = crate::local_file::read_regular_text(file, MAX_RC_BYTES) else {
                 continue;
             };
             for include in parse_includes(&text, file.parent().unwrap_or(Path::new(""))) {

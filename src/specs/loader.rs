@@ -204,7 +204,7 @@ fn read_user_spec(path: &Path) -> Result<String, String> {
     if metadata.len() > USER_SPEC_MAX_BYTES {
         return Err("user spec exceeds the 1 MiB file limit".into());
     }
-    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut file = crate::local_file::open_regular(path).map_err(|error| error.to_string())?;
     let opened = file.metadata().map_err(|error| error.to_string())?;
     if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
         return Err("user spec changed while it was being opened".into());

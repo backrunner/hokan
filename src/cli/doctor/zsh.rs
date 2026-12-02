@@ -1,5 +1,5 @@
 use std::{
-    env, fs,
+    env,
     path::{Path, PathBuf},
 };
 
@@ -37,7 +37,7 @@ pub(super) fn inspect_zsh_rc_files(login_shell: bool) -> (Check, Vec<Check>, Che
     let mut saw_file = false;
     for name in [".zshenv", ".zshrc"] {
         let path = base.join(name);
-        let contents = match fs::read_to_string(&path) {
+        let contents = match crate::local_file::read_regular_text(&path, 4 * 1024 * 1024) {
             Ok(contents) => contents,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
@@ -73,7 +73,7 @@ pub(super) fn inspect_zsh_rc_files(login_shell: bool) -> (Check, Vec<Check>, Che
 /// (`core.login_shell = false`) never sees it.
 pub(super) fn inspect_zsh_theme(base: &Path, login_shell: bool) -> Check {
     let zshrc = base.join(".zshrc");
-    if let Ok(contents) = fs::read_to_string(&zshrc)
+    if let Ok(contents) = crate::local_file::read_regular_text(&zshrc, 4 * 1024 * 1024)
         && let Some(theme) = theme_for_contents(&contents)
     {
         return Check::new(
@@ -82,7 +82,7 @@ pub(super) fn inspect_zsh_theme(base: &Path, login_shell: bool) -> Check {
         );
     }
     let zprofile = base.join(".zprofile");
-    if let Ok(contents) = fs::read_to_string(&zprofile)
+    if let Ok(contents) = crate::local_file::read_regular_text(&zprofile, 4 * 1024 * 1024)
         && let Some(theme) = theme_for_contents(&contents)
     {
         if login_shell {
