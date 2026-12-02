@@ -26,9 +26,12 @@ say() {
 require_writable_tree() {
   probe=$1
   while [ ! -e "$probe" ]; do
+    [ ! -L "$probe" ] || fail "$probe is a dangling symbolic link"
     parent=${probe%/*}
-    if [ -z "$parent" ] || [ "$parent" = "$probe" ]; then
+    if [ -z "$parent" ]; then
       probe=/
+    elif [ "$parent" = "$probe" ]; then
+      probe=.
     else
       probe=$parent
     fi
@@ -43,25 +46,14 @@ require_writable_tree() {
 
 # Private state lives in ~/.hokan by default (HOKAN_STATE_DIR, or
 # $XDG_STATE_HOME/hokan when set). Creating and checking it here means the
-# first launch cannot die on directory permissions; releases that used
-# ~/.local/state/hokan (and the pre-rename beta's .../hokann) are migrated by
-# the move below and again by the binary when it resolves the default path.
+# first launch can persist history. The binary migrates legacy state with a
+# directory rename even when the installer has created an empty destination.
 prepare_state_directory() {
-  if [ -z "${HOKAN_STATE_DIR:-}" ] && [ -z "${XDG_STATE_HOME:-}" ]; then
-    for legacy_name in hokan hokann; do
-      legacy_state_dir=$HOME/.local/state/$legacy_name
-      if [ -d "$legacy_state_dir" ] && [ ! -L "$legacy_state_dir" ] && [ ! -e "$state_dir" ]; then
-        if mv "$legacy_state_dir" "$state_dir" 2>/dev/null; then
-          say "Migrated state: $legacy_state_dir -> $state_dir"
-          break
-        fi
-      fi
-    done
-  fi
+  [ ! -L "$state_dir" ] || fail "$state_dir must be a directory owned by the current user"
   if [ -e "$state_dir" ] && [ ! -d "$state_dir" ]; then
     fail "$state_dir exists but is not a directory"
   fi
-  mkdir -p "$state_dir" 2>/dev/null \
+  (umask 077; mkdir -p "$state_dir") 2>/dev/null \
     || fail "cannot create state directory $state_dir; fix permissions on a parent directory or set HOKAN_STATE_DIR"
   chmod 700 "$state_dir" 2>/dev/null \
     || fail "cannot secure $state_dir; it is owned by another user"
@@ -71,7 +63,8 @@ prepare_state_directory() {
       chown "$home_owner" "$state_dir" 2>/dev/null || true
     fi
   fi
-  [ -w "$state_dir" ] || fail "state directory $state_dir is not writable"
+  [ -w "$state_dir" ] && [ -x "$state_dir" ] \
+    || fail "state directory $state_dir is not writable or searchable"
 }
 
 [ -n "${HOME:-}" ] || fail 'HOME is not set'
@@ -126,6 +119,14 @@ case "$state_dir" in
   /*) ;;
   *) fail 'HOKAN_STATE_DIR and XDG_STATE_HOME must be absolute paths' ;;
 esac
+while :; do
+  case "$state_dir" in
+    */.) state_dir=${state_dir%/.} ;;
+    */) state_dir=${state_dir%/} ;;
+    *) break ;;
+  esac
+done
+[ -n "$state_dir" ] || fail 'the filesystem root cannot be used as a private state directory'
 
 # Resolve the rc file the same way `hokan install` does — including one
 # symlink level, since the binary canonicalizes the target and dotfiles
@@ -150,7 +151,12 @@ if [ -L "$rc_target" ]; then
   rc_resolved=$(readlink "$rc_target")
   case "$rc_resolved" in
     /*) rc_target=$rc_resolved ;;
-    *) rc_target=${rc_target%/*}/$rc_resolved ;;
+    *)
+      case "$rc_target" in
+        */*) rc_target=${rc_target%/*}/$rc_resolved ;;
+        *) rc_target=$rc_resolved ;;
+      esac
+      ;;
   esac
 fi
 
@@ -162,9 +168,13 @@ require_writable_tree "$man_dir"
 rc_parent=${rc_target%/*}
 if [ "$rc_parent" = "$rc_target" ]; then
   rc_parent=.
+elif [ -z "$rc_parent" ]; then
+  rc_parent=/
 fi
 require_writable_tree "$rc_parent"
-[ -w "${TMPDIR:-/tmp}" ] || fail "temporary directory ${TMPDIR:-/tmp} is not writable"
+temp_root=${TMPDIR:-/tmp}
+[ -d "$temp_root" ] && [ -w "$temp_root" ] && [ -x "$temp_root" ] \
+  || fail "temporary directory $temp_root is missing or inaccessible"
 prepare_state_directory
 
 if [ -z "$requested_version" ]; then
@@ -197,8 +207,20 @@ if [ -n "$release_base_override" ]; then
 else
   release_base=https://github.com/$repository/releases/download/v$requested_version
 fi
-temporary_directory=$(mktemp -d "${TMPDIR:-/tmp}/hokan-install.XXXXXX")
-trap 'rm -rf "$temporary_directory"' EXIT HUP INT TERM
+temporary_directory=$(mktemp -d "$temp_root/hokan-install.XXXXXX")
+temporary_binary=
+temporary_man_page=
+temporary_backup=
+cleanup() {
+  [ -z "$temporary_binary" ] || rm -f "$temporary_binary"
+  [ -z "$temporary_man_page" ] || rm -f "$temporary_man_page"
+  [ -z "$temporary_backup" ] || rm -f "$temporary_backup"
+  rm -rf "$temporary_directory"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 archive=$temporary_directory/$archive_name
 checksums=$temporary_directory/SHA256SUMS
 
@@ -270,8 +292,15 @@ esac
 mkdir -p "$install_dir" "$man_dir"
 destination_binary=$install_dir/hokan
 destination_man_page=$man_dir/hokan.1
-temporary_binary=$install_dir/.hokan-install-$$
-temporary_man_page=$man_dir/.hokan.1-install-$$
+[ ! -L "$destination_binary" ] || fail "$destination_binary is a symbolic link"
+[ ! -L "$destination_man_page" ] && { [ ! -e "$destination_man_page" ] || [ -f "$destination_man_page" ]; } \
+  || fail "$destination_man_page must be a regular file"
+temporary_binary=$(mktemp "$install_dir/.hokan-install.XXXXXX")
+temporary_man_page=$(mktemp "$man_dir/.hokan.1-install.XXXXXX")
+cp "$source_binary" "$temporary_binary"
+chmod 0755 "$temporary_binary"
+cp "$source_man_page" "$temporary_man_page"
+chmod 0644 "$temporary_man_page"
 
 if [ -e "$destination_binary" ]; then
   [ -f "$destination_binary" ] && [ -x "$destination_binary" ] \
@@ -284,14 +313,18 @@ if [ -e "$destination_binary" ]; then
   else
     fail "$destination_binary exists but could not be verified as Hokan"
   fi
-  cp "$destination_binary" "$destination_binary.bak"
+  backup=$destination_binary.bak
+  [ ! -L "$backup" ] && { [ ! -e "$backup" ] || [ -f "$backup" ]; } \
+    || fail "$backup must be a regular file"
+  temporary_backup=$(mktemp "$install_dir/.hokan-backup.XXXXXX")
+  cp -p "$destination_binary" "$temporary_backup"
+  mv -f "$temporary_backup" "$backup"
+  temporary_backup=
 fi
-cp "$source_binary" "$temporary_binary"
-chmod 0755 "$temporary_binary"
 mv -f "$temporary_binary" "$destination_binary"
-cp "$source_man_page" "$temporary_man_page"
-chmod 0644 "$temporary_man_page"
+temporary_binary=
 mv -f "$temporary_man_page" "$destination_man_page"
+temporary_man_page=
 
 set -- install --managed-install --man-page "$destination_man_page"
 set -- "$@" --shell "$requested_shell"

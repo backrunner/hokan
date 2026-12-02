@@ -1,10 +1,12 @@
 use std::{
     env, fs,
     io::{self, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
+use fs2::FileExt;
+use nix::fcntl::OFlag;
 use tempfile::NamedTempFile;
 
 use crate::shell::{PROTOCOL_VERSION, ShellKind};
@@ -53,15 +55,20 @@ pub(crate) fn install_with_executable(
         .map(Path::to_owned)
         .map_or_else(|| default_rc_path(shell), Ok)?;
     let path = resolve_rc_target(&requested_path)?;
-    let original = read_optional_utf8(&path)?;
+    fs::create_dir_all(crate::local_file::parent(&path)?)?;
+    let lock = lock_rc_file(&path)?;
+    let original_file = read_optional_utf8(&path)?;
+    let original = original_file
+        .as_ref()
+        .map_or("", |file| file.contents.as_str());
     let block = integration_block(shell, executable, &path, on_demand);
-    let existing = block_range(&original)?;
+    let existing = block_range(original)?;
     let action = if existing.is_some() {
         "updated"
     } else {
         "installed"
     };
-    let mut updated = original.clone();
+    let mut updated = original.to_owned();
     if let Some(range) = existing {
         updated.replace_range(range, "");
     }
@@ -72,8 +79,8 @@ pub(crate) fn install_with_executable(
         writeln!(output, "already installed: {}", path.display())?;
         return Ok(IntegrationTarget { shell, path });
     }
-    let backup = backup_existing(&path)?;
-    atomic_write(&path, updated.as_bytes())?;
+    let backup = replace_rc_file(&path, original_file.as_ref(), updated.as_bytes())?;
+    drop(lock);
     writeln!(output, "{action}: {}", path.display())?;
     if let Some(backup) = backup {
         writeln!(output, "backup: {}", backup.display())?;
@@ -103,19 +110,27 @@ pub fn uninstall(
         .map(Path::to_owned)
         .map_or_else(|| default_rc_path(shell), Ok)?;
     let path = resolve_rc_target(&requested_path)?;
-    let original = read_optional_utf8(&path)?;
-    let Some(range) = block_range(&original)? else {
+    if read_optional_utf8(&path)?.is_none() {
+        writeln!(output, "integration not present: {}", path.display())?;
+        return Ok(IntegrationTarget { shell, path });
+    }
+    let lock = lock_rc_file(&path)?;
+    let Some(original) = read_optional_utf8(&path)? else {
+        writeln!(output, "integration not present: {}", path.display())?;
+        return Ok(IntegrationTarget { shell, path });
+    };
+    let Some(range) = block_range(&original.contents)? else {
         writeln!(output, "integration not present: {}", path.display())?;
         return Ok(IntegrationTarget { shell, path });
     };
 
-    let mut updated = original;
+    let mut updated = original.contents.clone();
     updated.replace_range(range, "");
     while updated.ends_with("\n\n\n") {
         updated.pop();
     }
-    let backup = backup_existing(&path)?;
-    atomic_write(&path, updated.as_bytes())?;
+    let backup = replace_rc_file(&path, Some(&original), updated.as_bytes())?;
+    drop(lock);
     writeln!(output, "removed integration: {}", path.display())?;
     if let Some(backup) = backup {
         writeln!(output, "backup: {}", backup.display())?;
@@ -156,6 +171,7 @@ fn default_rc_path(shell: ShellKind) -> crate::Result<PathBuf> {
         .map(PathBuf::from)
         .ok_or_else(|| crate::Error::Config("$HOME is not set".into()))?;
     let config_home = env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config"));
     let zdotdir = env::var_os("ZDOTDIR")
@@ -381,35 +397,67 @@ fn resolve_rc_target(path: &Path) -> crate::Result<PathBuf> {
     }
 }
 
-fn read_optional_utf8(path: &Path) -> crate::Result<String> {
-    match fs::File::open(path) {
-        Ok(mut file) => {
-            if file.metadata()?.len() > SHELL_RC_MAX_BYTES {
-                return Err(crate::Error::Config(format!(
-                    "refusing to modify shell configuration larger than 4 MiB: {}",
-                    path.display()
-                )));
-            }
-            let mut bytes = Vec::new();
-            Read::by_ref(&mut file)
-                .take(SHELL_RC_MAX_BYTES + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > SHELL_RC_MAX_BYTES {
-                return Err(crate::Error::Config(format!(
-                    "refusing to modify shell configuration larger than 4 MiB: {}",
-                    path.display()
-                )));
-            }
-            String::from_utf8(bytes).map_err(|_| {
-                crate::Error::Config(format!(
-                    "refusing to modify non-UTF-8 shell configuration {}",
-                    path.display()
-                ))
-            })
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(error.into()),
+fn lock_rc_file(path: &Path) -> crate::Result<fs::File> {
+    let lock = crate::local_file::open_lock(&crate::local_file::with_suffix(path, ".hokan.lock"))?;
+    FileExt::lock_exclusive(&lock)?;
+    Ok(lock)
+}
+
+#[derive(PartialEq)]
+struct RcFile {
+    contents: String,
+    mode: u32,
+    device: u64,
+    inode: u64,
+    change_time: (i64, i64),
+}
+
+fn read_optional_utf8(path: &Path) -> crate::Result<Option<RcFile>> {
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(crate::Error::Config(format!(
+            "refusing to modify non-file shell configuration {}",
+            path.display()
+        )));
     }
+    let too_large = || {
+        crate::Error::Config(format!(
+            "refusing to modify shell configuration larger than 4 MiB: {}",
+            path.display()
+        ))
+    };
+    if metadata.len() > SHELL_RC_MAX_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(SHELL_RC_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > SHELL_RC_MAX_BYTES {
+        return Err(too_large());
+    }
+    let contents = String::from_utf8(bytes).map_err(|_| {
+        crate::Error::Config(format!(
+            "refusing to modify non-UTF-8 shell configuration {}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(RcFile {
+        contents,
+        mode: metadata.permissions().mode(),
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        change_time: (metadata.ctime(), metadata.ctime_nsec()),
+    }))
 }
 
 fn block_range(contents: &str) -> crate::Result<Option<std::ops::Range<usize>>> {
@@ -459,12 +507,15 @@ fn block_range(contents: &str) -> crate::Result<Option<std::ops::Range<usize>>> 
     }
 }
 
-fn backup_existing(path: &Path) -> crate::Result<Option<PathBuf>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let mut source = fs::File::open(path)?;
-    let source_mode = source.metadata()?.permissions().mode();
+fn backup_existing(path: &Path, source: &RcFile) -> crate::Result<PathBuf> {
+    let parent = crate::local_file::parent(path)?;
+    let mut staged = NamedTempFile::new_in(parent)?;
+    staged.write_all(source.contents.as_bytes())?;
+    staged
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(source.mode))?;
+    staged.as_file().sync_all()?;
+
     for suffix in 0_u32..10_000 {
         let extension = if suffix == 0 {
             "hokan.bak".to_owned()
@@ -472,30 +523,14 @@ fn backup_existing(path: &Path) -> crate::Result<Option<PathBuf>> {
             format!("hokan.bak.{suffix}")
         };
         let candidate = path.with_extension(extension);
-        let mut destination = match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&candidate)
-        {
-            Ok(destination) => destination,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        };
-        let copy_result = (|| -> io::Result<()> {
-            io::copy(&mut source, &mut destination)?;
-            destination.set_permissions(fs::Permissions::from_mode(source_mode))?;
-            destination.sync_all()
-        })();
-        drop(destination);
-        if let Err(error) = copy_result {
-            let _ = fs::remove_file(&candidate);
-            return Err(error.into());
+        match staged.persist_noclobber(&candidate) {
+            Ok(_) => {
+                fs::File::open(parent)?.sync_all()?;
+                return Ok(candidate);
+            }
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => staged = error.file,
+            Err(error) => return Err(error.error.into()),
         }
-        if let Some(parent) = candidate.parent() {
-            fs::File::open(parent)?.sync_all()?;
-        }
-        return Ok(Some(candidate));
     }
     Err(crate::Error::Config(format!(
         "could not allocate a backup name for {}",
@@ -503,23 +538,39 @@ fn backup_existing(path: &Path) -> crate::Result<Option<PathBuf>> {
     )))
 }
 
-fn atomic_write(path: &Path, contents: &[u8]) -> crate::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        crate::Error::Config(format!("{} has no parent directory", path.display()))
-    })?;
-    fs::create_dir_all(parent)?;
-    let mode = fs::metadata(path)
-        .map(|metadata| metadata.permissions().mode())
-        .unwrap_or(0o600);
+fn replace_rc_file(
+    path: &Path,
+    original: Option<&RcFile>,
+    contents: &[u8],
+) -> crate::Result<Option<PathBuf>> {
+    let parent = crate::local_file::parent(path)?;
+    let directory = fs::File::open(parent)?;
     let mut temporary = NamedTempFile::new_in(parent)?;
-    temporary
-        .as_file_mut()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
+    let mode = original.map_or(0o600, |file| file.mode);
     temporary.write_all(contents)?;
-    temporary.as_file_mut().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    temporary
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
+    temporary.as_file().sync_all()?;
+
+    let backup = original
+        .map(|original| backup_existing(path, original))
+        .transpose()?;
+    if read_optional_utf8(path)?.as_ref() != original {
+        return Err(crate::Error::Config(format!(
+            "{} changed during Hokan integration; retry the operation",
+            path.display()
+        )));
+    }
+    if original.is_some() {
+        temporary.persist(path).map_err(|error| error.error)?;
+    } else {
+        temporary
+            .persist_noclobber(path)
+            .map_err(|error| error.error)?;
+    }
+    directory.sync_all()?;
+    Ok(backup)
 }
 
 #[cfg(test)]

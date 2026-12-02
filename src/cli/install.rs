@@ -1,10 +1,12 @@
 use std::{
     env, fs,
-    io::{Read, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    io::{ErrorKind, Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
+use fs2::FileExt;
+use nix::fcntl::OFlag;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -72,8 +74,10 @@ fn run_install_with_executable(
     executable: &Path,
 ) -> crate::Result<()> {
     let receipt_path = receipt_path(executable)?;
+    let lock = lock_installation(&receipt_path, managed_install)?;
     let existing = read_receipt(&receipt_path)?;
     if let Some(receipt) = &existing {
+        require_installation_lock(&lock, &receipt_path)?;
         validate_receipt(receipt, executable)?;
     }
     if let Some(path) = man_page {
@@ -99,6 +103,7 @@ fn run_install_with_executable(
         receipt.integrations.push(target);
         write_receipt(&receipt_path, &receipt)?;
     }
+    drop(lock);
     if !skip_font {
         write_font_setup(output);
     }
@@ -167,8 +172,10 @@ fn run_uninstall_with_executable(
     executable: &Path,
 ) -> crate::Result<()> {
     let receipt_path = receipt_path(executable)?;
+    let lock = lock_installation(&receipt_path, false)?;
     let mut receipt = read_receipt(&receipt_path)?;
     if let Some(installed) = &receipt {
+        require_installation_lock(&lock, &receipt_path)?;
         validate_receipt(installed, executable)?;
         validate_owned_binary(executable)?;
     }
@@ -257,11 +264,16 @@ fn receipt_path(executable: &Path) -> crate::Result<PathBuf> {
 }
 
 fn read_receipt(path: &Path) -> crate::Result<Option<InstallReceipt>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
+    let metadata = file.metadata()?;
     if !metadata.file_type().is_file()
         || metadata.uid() != nix::unistd::geteuid().as_raw()
         || metadata.permissions().mode() & 0o077 != 0
@@ -272,7 +284,6 @@ fn read_receipt(path: &Path) -> crate::Result<Option<InstallReceipt>> {
             path.display()
         )));
     }
-    let mut file = fs::File::open(path)?;
     let mut contents = String::new();
     Read::by_ref(&mut file)
         .take(RECEIPT_MAX_BYTES + 1)
@@ -290,6 +301,36 @@ fn read_receipt(path: &Path) -> crate::Result<Option<InstallReceipt>> {
         ))
     })?;
     Ok(Some(receipt))
+}
+
+fn lock_installation(receipt: &Path, managed: bool) -> crate::Result<Option<fs::File>> {
+    let path = crate::local_file::parent(receipt)?.join(".hokan-update.lock");
+    match crate::local_file::open_lock(&path) {
+        Ok(lock) => {
+            FileExt::lock_exclusive(&lock)?;
+            Ok(Some(lock))
+        }
+        Err(error)
+            if !managed
+                && matches!(
+                    error.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn require_installation_lock(lock: &Option<fs::File>, receipt: &Path) -> crate::Result<()> {
+    if lock.is_none() {
+        return Err(crate::Error::Config(format!(
+            "cannot lock the installation directory for {}",
+            receipt.display()
+        )));
+    }
+    Ok(())
 }
 
 fn validate_receipt(receipt: &InstallReceipt, executable: &Path) -> crate::Result<()> {
