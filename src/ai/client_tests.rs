@@ -13,7 +13,7 @@ use crate::{
         self, FAR_FUTURE, chat_success_body, request_path, spawn_mock_server,
         write_oauth_credential,
     },
-    config::write_api_key,
+    config::{write_api_key, write_credential},
     shell::ShellKind,
 };
 

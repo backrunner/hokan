@@ -15,15 +15,12 @@ use crate::{
     },
     config::{
         AiAuth, AiConfig, Config, ConfigPaths, CredentialError, OAuthTokens, ProviderCredential,
-        delete_credential, read_credential, validate_secret, write_credential,
+        read_credential, validate_secret, write_credential,
     },
 };
 
 /// 密钥输入的最大尝试次数；超出即取消向导（不写入任何内容）。
 const MAX_SECRET_ATTEMPTS: usize = 3;
-
-/// 凭据文件字节快照的大小上限，与 `credentials` 模块的读取上限一致。
-const SNAPSHOT_MAX_BYTES: u64 = 16 * 1024;
 
 /// The setup wizard is line-oriented so it remains usable over SSH and with
 /// pasted OAuth codes, but its output still benefits from a small visual
@@ -109,7 +106,7 @@ fn run_with_io_mode(
     tty: bool,
 ) -> crate::Result<()> {
     // 先加载配置：解析失败立即中止，避免覆盖损坏的配置文件。
-    let mut config = Config::load(&paths.config_file)?;
+    let config = Config::load(&paths.config_file)?;
     let color = tty
         && match config.ui.color.as_str() {
             "always" => true,
@@ -221,71 +218,37 @@ fn run_with_io_mode(
         _ => None,
     };
 
-    // 第五步：连接测试。AiClient 只能从磁盘读凭据，因此先写入；用户在失败
-    // 菜单选择"放弃"时恢复写入前的凭据状态。
-    let written = credential.is_some();
-    let mut snapshot: Option<Zeroizing<Vec<u8>>> = None;
-    if let Some(new_credential) = &credential {
-        // 条目级错误（InvalidFormat/InvalidSecret 等）不能当作"没有旧凭据"，
-        // 否则用户放弃时会走删除分支，误删已有条目；直接中止向导。
-        match read_credential(&paths.credentials_file, spec.slug) {
-            Ok(_) | Err(CredentialError::Missing) => {}
-            Err(error) => {
-                return Err(crate::Error::Config(format!(
-                    "凭据文件 {} 已损坏或无法读取（{error}），请先修复或删除后重试",
-                    paths.credentials_file.display()
-                )));
-            }
-        }
-        // 写入前做整体字节快照：v1 旧文件在首次 v2 写入时被迁移（旧 key 挂到
-        // 保留 slug 下），条目级恢复会留下"新 slug → 旧 key"的多余条目；只有
-        // 用快照整体还原才能回到写入前的精确状态。
-        snapshot = snapshot_credentials(&paths.credentials_file);
-        write_credential(&paths.credentials_file, spec.slug, new_credential)
-            .map_err(|error| crate::Error::Config(error.to_string()))?;
-    }
-    // 写入凭据之后的每一步（连接测试、失败菜单、write_atomic、终端 I/O）都
-    // 可能失败；任何 Err 返回前都必须恢复写入前的凭据，不能只给用户报错。
-    if let Err(error) = finish(
-        &mut wizard,
-        &mut config,
-        ai,
-        paths,
-        spec,
-        auth,
-        snapshot.as_deref().map(Vec::as_slice),
-        written,
-    ) {
-        restore_credential(
-            wizard.err,
-            wizard.theme,
-            paths,
-            spec.slug,
-            snapshot.as_deref().map(Vec::as_slice),
-            written,
-        );
-        return Err(error);
-    }
-    Ok(())
+    finish(&mut wizard, ai, paths, spec, auth, credential.as_ref())
 }
 
-/// 连接测试、失败菜单与最终的配置写回。调用方保证：返回 Err 时恢复凭据。
-#[expect(clippy::too_many_arguments)]
 fn finish(
     wizard: &mut Wizard<'_>,
-    config: &mut Config,
-    ai: AiConfig,
+    mut ai: AiConfig,
     paths: &ConfigPaths,
     spec: &ProviderSpec,
     auth: AiAuth,
-    snapshot: Option<&[u8]>,
-    written: bool,
+    credential: Option<&ProviderCredential>,
 ) -> crate::Result<()> {
+    // The connection test can refresh OAuth tokens. Give it an isolated store
+    // so neither the probe nor a cancelled wizard changes live credentials.
+    let staged = credential
+        .map(|credential| -> crate::Result<_> {
+            check_existing_credential(paths, spec.slug)?;
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("credentials.toml");
+            write_credential(&path, spec.slug, credential)
+                .map_err(|error| crate::Error::Config(error.to_string()))?;
+            Ok((directory, path))
+        })
+        .transpose()?;
+    let test_path = staged
+        .as_ref()
+        .map_or(paths.credentials_file.as_path(), |(_, path)| path.as_path());
     wizard.step(5, "连接测试", "确认凭据可用，再保存设置")?;
     wizard.info("正在测试连接…")?;
     let save = 'decision: {
         loop {
-            match (wizard.deps.connection_test)(&ai, &paths.credentials_file) {
+            match (wizard.deps.connection_test)(&ai, test_path) {
                 Ok(()) => {
                     wizard.success("连接成功")?;
                     break 'decision true;
@@ -309,21 +272,32 @@ fn finish(
         }
     };
     if !save {
-        restore_credential(
-            wizard.err,
-            wizard.theme,
-            paths,
-            spec.slug,
-            snapshot,
-            written,
-        );
         wizard.warning("已放弃，未保存配置。")?;
         return Ok(());
     }
 
-    // 第六步：仅更新 [ai] 节后原子写回。
-    config.ai = ai;
-    config.write_atomic(&paths.config_file)?;
+    // Merge into the latest config instead of the copy read before prompting.
+    let lock = Config::lock_edit(&paths.config_file)?;
+    let mut config = Config::load(&paths.config_file)?;
+    if let Some((_, staged_path)) = &staged {
+        check_existing_credential(paths, spec.slug)?;
+        let credential = read_credential(staged_path, spec.slug)
+            .map_err(|error| crate::Error::Config(error.to_string()))?;
+        if let ProviderCredential::OAuth(tokens) = &credential {
+            ai.account_id.clone_from(&tokens.account_id);
+        }
+        config.ai = ai;
+        config.write_with_credential(
+            &paths.config_file,
+            &paths.credentials_file,
+            spec.slug,
+            &credential,
+        )?;
+    } else {
+        config.ai = ai;
+        config.write_atomic(&paths.config_file)?;
+    }
+    drop(lock);
 
     wizard.step(6, "完成", "设置已写入本地配置")?;
     wizard.success("配置完成")?;
@@ -334,7 +308,7 @@ fn finish(
     )?;
     wizard.line(Tone::Value, format!("  端点     {}", config.ai.endpoint))?;
     wizard.line(Tone::Value, format!("  模型     {}", config.ai.model))?;
-    if written {
+    if staged.is_some() {
         wizard.line(
             Tone::Value,
             format!(
@@ -354,75 +328,13 @@ fn finish(
     Ok(())
 }
 
-/// 写入前对整个凭据文件做字节级快照（用于放弃时整体还原）；读不到或超限
-/// 视为"没有可用快照"，恢复时退化为条目级删除（尽力而为）。
-fn snapshot_credentials(path: &std::path::Path) -> Option<Zeroizing<Vec<u8>>> {
-    use std::io::Read;
-
-    let file = std::fs::File::open(path).ok()?;
-    let mut bytes = Zeroizing::new(Vec::new());
-    file.take(SNAPSHOT_MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > SNAPSHOT_MAX_BYTES {
-        return None;
-    }
-    Some(bytes)
-}
-
-/// 把快照字节安全写回凭据文件（临时文件 + persist + 0600 + fsync），与
-/// `credentials` 模块原子写的语义一致。
-fn write_snapshot(path: &std::path::Path, bytes: &[u8]) -> Result<(), CredentialError> {
-    let parent = path.parent().ok_or(CredentialError::InvalidFormat)?;
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".credentials.toml.")
-        .tempfile_in(parent)?;
-    set_snapshot_permissions(temporary.as_file())?;
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    std::fs::File::open(parent)?.sync_all()?;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_snapshot_permissions(file: &std::fs::File) -> Result<(), CredentialError> {
-    use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_snapshot_permissions(_: &std::fs::File) -> Result<(), CredentialError> {
-    Ok(())
-}
-
-/// 放弃时把凭据存储恢复到写入前的状态：有快照则整体还原（同时覆盖 v1→v2
-/// 迁移残留），没有快照（原本无文件）则删除新条目。
-fn restore_credential(
-    err: &mut dyn Write,
-    theme: Theme,
-    paths: &ConfigPaths,
-    slug: &str,
-    snapshot: Option<&[u8]>,
-    written: bool,
-) {
-    if !written {
-        return;
-    }
-    let result = match snapshot {
-        Some(bytes) => write_snapshot(&paths.credentials_file, bytes),
-        None => delete_credential(&paths.credentials_file, slug),
-    };
-    // 尽力恢复；Missing 说明条目本就不存在，无需报告。
-    if let Err(error) = result
-        && !matches!(error, CredentialError::Missing)
-    {
-        let _ = writeln!(
-            err,
-            "{}",
-            theme.paint(Tone::Error, format!("✗ 恢复凭据失败：{error}"))
-        );
+fn check_existing_credential(paths: &ConfigPaths, slug: &str) -> crate::Result<()> {
+    match read_credential(&paths.credentials_file, slug) {
+        Ok(_) | Err(CredentialError::Missing) => Ok(()),
+        Err(error) => Err(crate::Error::Config(format!(
+            "凭据文件 {} 已损坏或无法读取（{error}），请先修复或删除后重试",
+            paths.credentials_file.display()
+        ))),
     }
 }
 

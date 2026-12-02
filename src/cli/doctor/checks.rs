@@ -33,7 +33,9 @@ pub(super) fn inspect_config() -> (Option<ConfigPaths>, Option<Config>, Check, C
             );
         }
     };
-    if !paths.config_file.exists() {
+    if fs::symlink_metadata(&paths.config_file)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
         return (
             Some(paths),
             Some(Config::default()),

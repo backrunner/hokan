@@ -19,9 +19,11 @@ pub struct ConfigPaths {
 impl ConfigPaths {
     pub fn discover() -> crate::Result<Self> {
         let home = env::var_os("HOME")
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .ok_or_else(|| crate::Error::Config("$HOME is not set".into()))?;
         let config_root = env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config"))
             .join("hokan");
@@ -31,6 +33,7 @@ impl ConfigPaths {
             env::var_os("XDG_STATE_HOME").as_deref(),
         )?;
         let cache_directory = env::var_os("XDG_CACHE_HOME")
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".cache"))
             .join("hokan");

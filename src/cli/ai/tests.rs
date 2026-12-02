@@ -730,6 +730,39 @@ fn abort_after_v1_migration_restores_file_bytes() {
     );
 }
 
+#[test]
+fn cancelling_connection_test_preserves_a_concurrent_credential_update() {
+    let directory = tempfile::tempdir().expect("directory");
+    let paths = paths(&directory);
+    write_credential(
+        &paths.credentials_file,
+        "deepseek",
+        &ProviderCredential::ApiKey(Zeroizing::new("old-key".to_owned())),
+    )
+    .expect("old credential");
+    let live_path = paths.credentials_file.clone();
+    let mut deps = base_deps();
+    deps.connection_test = Box::new(move |_, test_path| {
+        assert_ne!(test_path, live_path);
+        assert!(matches!(
+            read_credential(test_path, "deepseek").expect("test credential"),
+            ProviderCredential::ApiKey(key) if key.as_str() == "staged-key"
+        ));
+        write_credential(
+            &live_path,
+            "deepseek",
+            &ProviderCredential::ApiKey(Zeroizing::new("concurrent-key".to_owned())),
+        )
+        .expect("concurrent credential");
+        Err("connection failed".into())
+    });
+    let (_, _, result) = run_script("1\nstaged-key\n\nq\n", &paths, deps);
+    result.expect("cancel wizard");
+    assert!(matches!(
+        read_credential(&paths.credentials_file, "deepseek").expect("live credential"),
+        ProviderCredential::ApiKey(key) if key.as_str() == "concurrent-key"
+    ));
+}
 /// 起一次性的本地 HTTP 服务器返回给定响应体，返回模型列表端点。
 fn spawn_model_server(body: Vec<u8>) -> String {
     use std::io::{Read, Write};

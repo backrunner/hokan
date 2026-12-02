@@ -1,6 +1,37 @@
 use super::*;
 
 #[test]
+fn config_load_distinguishes_missing_from_unreadable_paths() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let root = tempfile::tempdir().expect("root");
+    let path = root.path().join("config.toml");
+    assert_eq!(
+        Config::load(&path).expect("missing defaults"),
+        Config::default()
+    );
+    symlink(root.path().join("missing.toml"), &path).expect("dangling link");
+    assert!(Config::load(&path).is_err());
+
+    let blocked = root.path().join("blocked");
+    fs::create_dir(&blocked).expect("create directory");
+    let config = blocked.join("config.toml");
+    fs::write(&config, "version = 1").expect("config");
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o600)).expect("deny traversal");
+    let result = Config::load(&config);
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).expect("allow cleanup");
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    assert!(
+        result
+            .expect_err("permission error")
+            .to_string()
+            .contains("config.toml")
+    );
+}
+
+#[test]
 fn legacy_ascii_icons_field_is_accepted_and_ignored() {
     let config: Config = toml::from_str("version = 1\n[ui]\nascii_icons = true\n")
         .expect("legacy ascii_icons must still parse");

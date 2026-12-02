@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -44,12 +44,18 @@ impl Default for Config {
 
 impl Config {
     pub fn load(path: &Path) -> crate::Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
         let mut options = fs::OpenOptions::new();
         options.read(true).custom_flags(OFlag::O_NONBLOCK.bits());
-        let mut file = options.open(path)?;
+        let mut file = match options.open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Ok(Self::default());
+                }
+                _ => return Err(config_read_error(path, error)),
+            },
+            Err(error) => return Err(config_read_error(path, error)),
+        };
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(crate::Error::Config(format!(
@@ -200,39 +206,65 @@ impl Config {
     }
 
     pub fn write_default(path: &Path) -> crate::Result<()> {
-        let parent = path.parent().ok_or_else(|| {
-            crate::Error::Config(format!("{} has no parent directory", path.display()))
-        })?;
-        fs::create_dir_all(parent)?;
-        let text = toml::to_string_pretty(&Self::default())
-            .map_err(|error| crate::Error::Config(error.to_string()))?;
-        let mut file = match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        let (temporary, directory) = Self::default().stage_write(path)?;
+        match temporary.persist_noclobber(path) {
+            Ok(_) => {}
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
                 return Err(crate::Error::Config(format!(
                     "refusing to overwrite {}",
                     path.display()
                 )));
             }
-            Err(error) => return Err(error.into()),
-        };
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        fs::File::open(parent)?.sync_all()?;
+            Err(error) => return Err(error.error.into()),
+        }
+        directory.sync_all()?;
         Ok(())
     }
 
     pub fn write_atomic(&self, path: &Path) -> crate::Result<()> {
-        self.validate()?;
-        let parent = path.parent().ok_or_else(|| {
-            crate::Error::Config(format!("{} has no parent directory", path.display()))
+        let (temporary, directory) = self.stage_write(path)?;
+        temporary.persist(path).map_err(|error| error.error)?;
+        directory.sync_all()?;
+        Ok(())
+    }
+
+    pub(crate) fn lock_edit(path: &Path) -> crate::Result<fs::File> {
+        use fs2::FileExt;
+
+        fs::create_dir_all(crate::local_file::parent(path)?)?;
+        let lock = crate::local_file::open_lock(&crate::local_file::with_suffix(path, ".lock"))?;
+        FileExt::lock_exclusive(&lock)?;
+        Ok(lock)
+    }
+
+    pub(crate) fn write_with_credential(
+        &self,
+        path: &Path,
+        credential_path: &Path,
+        slug: &str,
+        credential: &super::ProviderCredential,
+    ) -> crate::Result<()> {
+        let (temporary, directory) = self.stage_write(path)?;
+        let slug = if slug.is_empty() {
+            super::credentials::LEGACY_PROVIDER_SLUG
+        } else {
+            slug
+        };
+        super::credentials::write_credential_then(credential_path, slug, credential, || {
+            temporary
+                .persist(path)
+                .map(|_| ())
+                .map_err(|error| error.error)
         })?;
+        directory.sync_all()?;
+        Ok(())
+    }
+
+    fn stage_write(&self, path: &Path) -> crate::Result<(tempfile::NamedTempFile, fs::File)> {
+        self.validate()?;
+        let parent = crate::local_file::parent(path)?;
         fs::create_dir_all(parent)?;
+        let directory = fs::File::open(parent)?;
         let text = toml::to_string_pretty(self)
             .map_err(|error| crate::Error::Config(error.to_string()))?;
         let mut temporary = tempfile::Builder::new()
@@ -240,10 +272,12 @@ impl Config {
             .tempfile_in(parent)?;
         temporary.write_all(text.as_bytes())?;
         temporary.as_file().sync_all()?;
-        temporary.persist(path).map_err(|error| error.error)?;
-        fs::File::open(parent)?.sync_all()?;
-        Ok(())
+        Ok((temporary, directory))
     }
+}
+
+fn config_read_error(path: &Path, error: std::io::Error) -> crate::Error {
+    crate::Error::Config(format!("cannot open {}: {error}", path.display()))
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

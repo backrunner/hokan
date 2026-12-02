@@ -17,8 +17,8 @@ use crate::{
     },
     config::{
         AI_NO_AUTH_PROVIDER_SLUGS, AiAuth, AiConfig, CredentialError, OAuthTokens,
-        ProviderCredential, load_api_key, read_credential, resolve_credential_path,
-        write_credential,
+        ProviderCredential, load_api_key, read_credential, replace_oauth_if_current,
+        resolve_credential_path, same_oauth_tokens,
     },
 };
 
@@ -310,18 +310,26 @@ impl AiClient {
                 // holds no debug-log channel, so the failure is deliberately
                 // swallowed here; a lost rotation stays observable through
                 // the repeated refresh traffic in `hokan doctor`.
-                let _ = write_credential(
+                let current = replace_oauth_if_current(
                     &self.credential_path(),
                     self.provider_slug(),
-                    &ProviderCredential::OAuth(refreshed.clone()),
+                    &tokens,
+                    &refreshed,
                 );
-                Ok(refreshed)
+                Ok(current.ok().flatten().unwrap_or(refreshed))
             }
             // The refresh token was revoked (`invalid_grant` arrives as a
             // 400): every following request would pay a doomed refresh round
             // trip, so fail fast and send the user back to `hokan ai setup`.
             Err(OAuthError::ServerRejected(400)) | Err(OAuthError::Denied) => {
-                Err(AiClientError::CredentialRejected)
+                match read_credential(&self.credential_path(), self.provider_slug()) {
+                    Ok(ProviderCredential::OAuth(current))
+                        if !same_oauth_tokens(&current, &tokens) =>
+                    {
+                        Ok(current)
+                    }
+                    _ => Err(AiClientError::CredentialRejected),
+                }
             }
             // Transient failure: keep the stale tokens so the server answers
             // 401 instead of failing locally.

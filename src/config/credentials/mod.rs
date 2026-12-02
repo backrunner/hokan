@@ -21,7 +21,7 @@ pub use store::{CredentialError, OAuthTokens, ProviderCredential};
 /// Slug under which a legacy v1 single-key file is migrated when a v2 write
 /// merges it into the per-provider store. The v1 format carries no provider
 /// name, so a reserved slug keeps the key reachable without inventing one.
-const LEGACY_PROVIDER_SLUG: &str = "default";
+pub(super) const LEGACY_PROVIDER_SLUG: &str = "default";
 
 pub fn resolve_credential_path(config: &AiConfig, default_path: &Path) -> Option<PathBuf> {
     let configured = config.api_key_file.as_ref()?;
@@ -120,20 +120,90 @@ pub fn write_credential(
     validate_credential(credential)?;
     let _lock = lock_credential_store(path)?;
     let mut providers = match read_credential_store(path) {
-        Ok(CredentialStore::V1(key)) => {
-            let mut providers = BTreeMap::new();
-            providers.insert(
-                LEGACY_PROVIDER_SLUG.to_owned(),
-                ProviderEntry::from(&ProviderCredential::ApiKey(key)),
-            );
-            providers
-        }
-        Ok(CredentialStore::V2(providers)) => providers,
+        Ok(store) => into_providers(store),
         Err(CredentialError::Missing) => BTreeMap::new(),
         Err(error) => return Err(error),
     };
     providers.insert(slug.to_owned(), ProviderEntry::from(credential));
     write_credential_store(path, &providers)
+}
+
+pub(super) fn write_credential_then(
+    path: &Path,
+    slug: &str,
+    credential: &ProviderCredential,
+    commit: impl FnOnce() -> std::io::Result<()>,
+) -> crate::Result<()> {
+    let config_error = |error: CredentialError| crate::Error::Config(error.to_string());
+    validate_credential(credential).map_err(config_error)?;
+    let _lock = lock_credential_store(path).map_err(config_error)?;
+    let (previous, mut providers) = match store::read_private_bytes(path) {
+        Ok(bytes) => {
+            let store = store::parse_store(&bytes).map_err(config_error)?;
+            (Some(bytes), into_providers(store))
+        }
+        Err(CredentialError::Missing) => (None, BTreeMap::new()),
+        Err(error) => return Err(config_error(error)),
+    };
+    providers.insert(slug.to_owned(), ProviderEntry::from(credential));
+    write_credential_store(path, &providers).map_err(config_error)?;
+    if let Err(error) = commit() {
+        let restored = if let Some(previous) = previous {
+            io::write_private_bytes(path, &previous)
+        } else {
+            remove_store(path)
+        };
+        if let Err(restore_error) = restored {
+            return Err(crate::Error::Config(format!(
+                "could not save configuration: {error}; credential rollback failed: {restore_error}"
+            )));
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn replace_oauth_if_current(
+    path: &Path,
+    slug: &str,
+    previous: &OAuthTokens,
+    refreshed: &OAuthTokens,
+) -> Result<Option<OAuthTokens>, CredentialError> {
+    let _lock = lock_credential_store(path)?;
+    let CredentialStore::V2(mut providers) = read_credential_store(path)? else {
+        return Ok(None);
+    };
+    let Some(entry) = providers.remove(slug) else {
+        return Ok(None);
+    };
+    let ProviderCredential::OAuth(current) = entry.into_credential()? else {
+        return Ok(None);
+    };
+    if !same_oauth_tokens(&current, previous) {
+        return Ok(Some(current));
+    }
+    let credential = ProviderCredential::OAuth(refreshed.clone());
+    validate_credential(&credential)?;
+    providers.insert(slug.to_owned(), ProviderEntry::from(&credential));
+    write_credential_store(path, &providers)?;
+    Ok(None)
+}
+
+pub(crate) fn same_oauth_tokens(left: &OAuthTokens, right: &OAuthTokens) -> bool {
+    left.expires_at == right.expires_at
+        && left.access_token.as_str() == right.access_token.as_str()
+        && left.refresh_token.as_str() == right.refresh_token.as_str()
+        && left.account_id == right.account_id
+}
+
+fn into_providers(store: CredentialStore) -> BTreeMap<String, ProviderEntry> {
+    match store {
+        CredentialStore::V1(key) => BTreeMap::from([(
+            LEGACY_PROVIDER_SLUG.to_owned(),
+            ProviderEntry::from(&ProviderCredential::ApiKey(key)),
+        )]),
+        CredentialStore::V2(providers) => providers,
+    }
 }
 
 /// Removes `slug`'s credential; deletes the file once no entries remain.
@@ -149,12 +219,16 @@ pub fn delete_credential(path: &Path, slug: &str) -> Result<(), CredentialError>
         return Err(CredentialError::Missing);
     }
     if providers.is_empty() {
-        fs::remove_file(path)?;
-        let parent = path.parent().ok_or(CredentialError::InvalidFormat)?;
-        fs::File::open(parent)?.sync_all()?;
-        return Ok(());
+        return remove_store(path);
     }
     write_credential_store(path, &providers)
+}
+
+fn remove_store(path: &Path) -> Result<(), CredentialError> {
+    let directory = fs::File::open(crate::local_file::parent(path)?)?;
+    fs::remove_file(path)?;
+    directory.sync_all()?;
+    Ok(())
 }
 
 fn read_api_key_file(path: &Path, slug: &str) -> Result<Zeroizing<String>, CredentialError> {

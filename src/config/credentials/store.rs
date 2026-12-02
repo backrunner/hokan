@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 
 use super::io::open_without_following_symlinks;
 
-const CREDENTIAL_FILE_MAX_BYTES: u64 = 16 * 1024;
+pub(super) const CREDENTIAL_FILE_MAX_BYTES: u64 = 16 * 1024;
 const API_KEY_MAX_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Error)]
@@ -176,6 +176,10 @@ pub(super) fn validate_credential(credential: &ProviderCredential) -> Result<(),
 }
 
 pub(super) fn read_credential_store(path: &Path) -> Result<CredentialStore, CredentialError> {
+    parse_store(&read_private_bytes(path)?)
+}
+
+pub(super) fn read_private_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>, CredentialError> {
     let mut file = open_without_following_symlinks(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
@@ -192,7 +196,11 @@ pub(super) fn read_credential_store(path: &Path) -> Result<CredentialStore, Cred
     if bytes.len() as u64 > CREDENTIAL_FILE_MAX_BYTES {
         return Err(CredentialError::TooLarge);
     }
-    let text = std::str::from_utf8(&bytes).map_err(|_| CredentialError::InvalidFormat)?;
+    Ok(bytes)
+}
+
+pub(super) fn parse_store(bytes: &[u8]) -> Result<CredentialStore, CredentialError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| CredentialError::InvalidFormat)?;
     let probe: VersionProbe = toml::from_str(text).map_err(|_| CredentialError::InvalidFormat)?;
     match probe.version {
         1 => {

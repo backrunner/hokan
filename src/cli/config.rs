@@ -48,13 +48,17 @@ fn run_with_io(
             api_key_env,
             api_key_stdin,
         } => {
-            let mut config = Config::load(&paths.config_file)?;
             let changed = enable
                 || disable
                 || endpoint.is_some()
                 || model.is_some()
                 || api_key_env.is_some()
                 || api_key_stdin;
+            let key = api_key_stdin.then(|| read_api_key(input)).transpose()?;
+            let lock = changed
+                .then(|| Config::lock_edit(&paths.config_file))
+                .transpose()?;
+            let mut config = Config::load(&paths.config_file)?;
             if enable {
                 config.ai.enabled = true;
             }
@@ -71,27 +75,22 @@ fn run_with_io(
                 config.ai.api_key_env = api_key_env;
                 config.ai.api_key_file = None;
             }
-            if api_key_stdin {
-                let key = read_api_key(input)?;
+            if let Some(key) = key {
                 // A configured provider owns its own slug so key rotation
                 // lands where `load_api_key` actually reads; legacy setups
                 // (no provider) keep the reserved migration slug.
-                let provider = config.ai.provider.trim();
-                if provider.is_empty() {
-                    crate::config::write_api_key(&paths.credentials_file, &key)
-                        .map_err(|error| crate::Error::Config(error.to_string()))?;
-                } else {
-                    crate::config::write_credential(
-                        &paths.credentials_file,
-                        provider,
-                        &crate::config::ProviderCredential::ApiKey(key),
-                    )
-                    .map_err(|error| crate::Error::Config(error.to_string()))?;
-                }
                 config.ai.api_key_file = Some(PathBuf::from("credentials.toml"));
-            }
-            if changed {
+                config.write_with_credential(
+                    &paths.config_file,
+                    &paths.credentials_file,
+                    config.ai.provider.trim(),
+                    &crate::config::ProviderCredential::ApiKey(key),
+                )?;
+            } else if changed {
                 config.write_atomic(&paths.config_file)?;
+            }
+            drop(lock);
+            if changed {
                 writeln!(output, "updated: {}", paths.config_file.display())?;
             }
             write_ai_status(output, &config, paths)?;

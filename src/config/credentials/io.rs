@@ -1,16 +1,11 @@
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, fs, io::Write, path::Path};
 
 use fs2::FileExt;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     CredentialError,
-    store::{CredentialFileV2Ref, ProviderEntry},
+    store::{CREDENTIAL_FILE_MAX_BYTES, CredentialFileV2Ref, ProviderEntry},
 };
 
 /// Opens (creating if needed) the sibling lock file next to `path` and takes
@@ -19,17 +14,9 @@ use super::{
 /// processes cannot lose each other's entries; read paths stay lock-free.
 /// The lock file itself holds no data and is kept 0600.
 pub(super) fn lock_credential_store(path: &Path) -> Result<fs::File, CredentialError> {
-    let parent = path.parent().ok_or(CredentialError::InvalidFormat)?;
-    fs::create_dir_all(parent)?;
-    set_private_directory_permissions(parent)?;
-    let mut lock_name = path.as_os_str().to_os_string();
-    lock_name.push(".lock");
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(PathBuf::from(lock_name))?;
+    let parent = crate::local_file::parent(path)?;
+    crate::local_file::private_directory(parent)?;
+    let lock = crate::local_file::open_lock(&crate::local_file::with_suffix(path, ".lock"))?;
     set_private_file_permissions(&lock)?;
     lock.lock_exclusive()?;
     Ok(lock)
@@ -39,26 +26,31 @@ pub(super) fn write_credential_store(
     path: &Path,
     providers: &BTreeMap<String, ProviderEntry>,
 ) -> Result<(), CredentialError> {
-    let parent = path.parent().ok_or(CredentialError::InvalidFormat)?;
-    fs::create_dir_all(parent)?;
-    set_private_directory_permissions(parent)?;
-
     let value = CredentialFileV2Ref {
         version: 2,
         providers,
     };
     let mut rendered =
         Zeroizing::new(toml::to_string(&value).map_err(|_| CredentialError::InvalidFormat)?);
+    if rendered.len() as u64 > CREDENTIAL_FILE_MAX_BYTES {
+        return Err(CredentialError::TooLarge);
+    }
+    let result = write_private_bytes(path, rendered.as_bytes());
+    rendered.as_mut_str().zeroize();
+    result
+}
+
+pub(super) fn write_private_bytes(path: &Path, bytes: &[u8]) -> Result<(), CredentialError> {
+    let parent = crate::local_file::parent(path)?;
+    let directory = fs::File::open(parent)?;
     let mut temporary = tempfile::Builder::new()
         .prefix(".credentials.toml.")
         .tempfile_in(parent)?;
     set_private_file_permissions(temporary.as_file())?;
-    temporary.write_all(rendered.as_bytes())?;
-    rendered.as_mut_str().zeroize();
+    temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
-    set_private_file_permissions(&fs::File::open(path)?)?;
-    fs::File::open(parent)?.sync_all()?;
+    directory.sync_all()?;
     Ok(())
 }
 
@@ -110,18 +102,6 @@ pub(super) fn validate_private_metadata(metadata: &fs::Metadata) -> Result<(), C
 
 #[cfg(not(unix))]
 pub(super) fn validate_private_metadata(_: &fs::Metadata) -> Result<(), CredentialError> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_private_directory_permissions(path: &Path) -> Result<(), CredentialError> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_private_directory_permissions(_: &Path) -> Result<(), CredentialError> {
     Ok(())
 }
 

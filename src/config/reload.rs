@@ -23,14 +23,22 @@ struct FileStamp {
     device: u64,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum PathStamp {
+    File(FileStamp),
+    Unavailable(std::io::ErrorKind),
 }
 
 #[derive(Debug)]
 pub struct ConfigWatcher {
     config_path: PathBuf,
     credential_path: PathBuf,
-    observed_config: Option<FileStamp>,
-    observed_credential: Option<FileStamp>,
+    observed_config: PathStamp,
+    observed_credential: PathStamp,
     next_poll: Instant,
 }
 
@@ -72,21 +80,31 @@ impl ConfigWatcher {
     }
 }
 
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let metadata = fs::metadata(path).ok()?;
+fn file_stamp(path: &Path) -> PathStamp {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(path) {
+                Ok(metadata) => metadata,
+                Err(error) => return PathStamp::Unavailable(error.kind()),
+            }
+        }
+        Err(error) => return PathStamp::Unavailable(error.kind()),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Some(FileStamp {
+        PathStamp::File(FileStamp {
             length: metadata.len(),
             modified: metadata.modified().ok(),
             device: metadata.dev(),
             inode: metadata.ino(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
         })
     }
     #[cfg(not(unix))]
     {
-        Some(FileStamp {
+        PathStamp::File(FileStamp {
             length: metadata.len(),
             modified: metadata.modified().ok(),
         })
