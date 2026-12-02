@@ -133,6 +133,24 @@ fn descriptionless_rows_preserve_aliases_continuations_and_section_boundaries() 
 }
 
 #[test]
+fn long_command_signatures_take_their_description_from_the_next_line() {
+    let help = parse_help_output_for_scope(
+        "claude",
+        &["mcp".into()],
+        "Commands:\n  add [options] <name> <commandOrUrl> [args...]\n      Add an MCP server\n  unfinished [options]\n  unrelated [options] other\n      Text under an invalid signature\n  get <name>  Get a server\n",
+    );
+    let entries: Vec<_> = help
+        .subcommands
+        .iter()
+        .map(|row| (row.name.as_str(), row.description.as_str()))
+        .collect();
+    assert_eq!(
+        entries,
+        [("add", "Add an MCP server"), ("get", "Get a server")]
+    );
+}
+
+#[test]
 fn parses_and_merges_all_documented_entries_past_two_hundred() {
     let mut modern = String::from("Commands:\n");
     let mut man = String::from("COMMANDS\n");

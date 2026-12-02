@@ -103,16 +103,30 @@ pub(super) fn fetch_with_fallback(
 
 pub(super) fn merge_help_sources(
     command: &str,
-    man: CommandHelp,
+    mut documentation: CommandHelp,
     help: CommandHelp,
 ) -> CommandHelp {
     if command == "brew" {
         // Homebrew's concise help output is explicitly ordered around common
         // workflows; keep it first and append the broader man-page surface.
-        merge_help(help, man)
-    } else {
-        merge_help(man, help)
+        return merge_help(help, documentation);
     }
+    if command == "cargo" && help.subcommands_exhaustive {
+        // Manuals from other toolchains can document commands that this
+        // binary cannot run. A complete installed list includes its plugins.
+        let installed: HashSet<_> = help
+            .subcommands
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect();
+        documentation
+            .subcommands
+            .retain(|row| installed.contains(row.name.as_str()));
+        documentation
+            .subcommand_aliases
+            .retain(|alias| help.subcommand_aliases.contains(alias));
+    }
+    merge_help(documentation, help)
 }
 
 pub(super) fn merge_help(mut primary: CommandHelp, fallback: CommandHelp) -> CommandHelp {
@@ -170,6 +184,7 @@ pub(super) fn fetch_help_program_for_scope(
     search_path: Option<&OsStr>,
 ) -> CommandHelp {
     let mut combined = CommandHelp::default();
+    let cargo_root = command == "cargo" && scope.is_empty();
     for arguments in help_probe_arguments(command, scope) {
         let Ok(output) = crate::platform::run_bounded_with_path(
             program,
@@ -190,7 +205,15 @@ pub(super) fn fetch_help_program_for_scope(
                 parsed = merge_help(parsed, parse_help_output_for_scope(command, scope, &text));
             }
         }
-        combined = merge_help(combined, parsed);
+        combined = if cargo_root {
+            // Ordinary Cargo help may list only common commands. Preserve
+            // fallback documentation if the full listing fails or is partial.
+            parsed.subcommands_exhaustive &=
+                arguments.first().is_some_and(|arg| arg == "--list") && output.status.success();
+            merge_help_sources(command, combined, parsed)
+        } else {
+            merge_help(combined, parsed)
+        };
     }
     combined
 }

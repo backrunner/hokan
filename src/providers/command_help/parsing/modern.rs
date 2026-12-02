@@ -172,17 +172,14 @@ pub(crate) fn parse_help_output_for_scope(
             }
             continue;
         }
-        if let Some((mut names, description)) = help_subcommand_row(line) {
-            let indent = indent_of(line);
-            if command_row_indent.is_some_and(|expected| indent > expected) {
-                continue;
-            }
+        let indent = indent_of(line);
+        if command_row_indent.is_some_and(|expected| indent > expected) {
+            continue;
+        }
+        if let Some((names, description)) =
+            help_subcommand_row(line, block_description(&lines, index, indent))
+        {
             command_row_indent = Some(command_row_indent.map_or(indent, |value| value.min(indent)));
-            let description = match block_description(&lines, index, indent_of(line)) {
-                Some(continuation) => format!("{description} {continuation}"),
-                None => description,
-            };
-            names.extend(description_aliases(&description));
             // Cargo-style installed command lists document aliases as their own
             // rows. Accept them for input/history without duplicating recommendations.
             if description
@@ -429,6 +426,7 @@ pub(in crate::providers::command_help) fn is_help_section_header(line: &str) -> 
 /// accepted and retained for validation without creating duplicate rows.
 pub(in crate::providers::command_help) fn help_subcommand_row(
     line: &str,
+    continuation: Option<String>,
 ) -> Option<(Vec<String>, String)> {
     if line.starts_with('-') || !line.starts_with(char::is_whitespace) {
         return None;
@@ -457,15 +455,26 @@ pub(in crate::providers::command_help) fn help_subcommand_row(
             names.swap(0, canonical);
         }
     }
-    // A descriptionless row must consist only of command names. Do not turn
-    // prose or an unsupported usage signature into an extra recommendation.
-    if description.is_empty() && signature_words.next().is_some() {
+    // A long signature can occupy the full row, with its description below.
+    // Only accept extra words in that case when they are explicit operands.
+    let documented_operand = |word: &str| {
+        continuation.is_some()
+            && word.len() > 2
+            && ((word.starts_with('<') && word.ends_with('>'))
+                || (word.starts_with('[') && word.ends_with(']')))
+    };
+    if description.is_empty() && !signature_words.all(documented_operand) {
         return None;
     }
-    names.extend(description_aliases(description));
+    let description = match continuation {
+        Some(text) if description.is_empty() => text,
+        Some(text) => format!("{description} {text}"),
+        None => description.to_owned(),
+    };
+    names.extend(description_aliases(&description));
     let mut seen = HashSet::new();
     names.retain(|name| seen.insert(name.clone()));
-    Some((names, description.to_owned()))
+    Some((names, description))
 }
 
 pub(in crate::providers::command_help) fn split_help_columns(line: &str) -> Option<(&str, &str)> {

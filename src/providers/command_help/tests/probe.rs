@@ -24,6 +24,49 @@ fn cargo_help_merges_complete_extension_lists_with_root_flags() {
 }
 
 #[test]
+fn cargo_installed_commands_control_which_manual_entries_are_recommended() {
+    let manual = parse_help_output(
+        "cargo",
+        "Commands:\n  build  Compile a package\n  obsolete  Superseded command\n  old  alias: build\n",
+    );
+    let dir = tempfile::tempdir().expect("cargo directory");
+    let cargo = dir.path().join("cargo");
+    fs::write(&cargo, "#!/bin/sh\ncase \"$1\" in\n--help) printf 'Commands:\\n  build  Build\\n' ;;\n--list) cat \"$0.list\" ;;\nesac\n").expect("script");
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).expect("script mode");
+
+    let combined = || {
+        fetch_with_fallback(
+            "cargo",
+            |_| manual.clone(),
+            |_| fetch_help_program("cargo", cargo.as_os_str()),
+        )
+    };
+    let fallback = combined();
+    assert!(
+        fallback
+            .subcommands
+            .iter()
+            .any(|entry| entry.name == "obsolete")
+    );
+    fs::write(
+        dir.path().join("cargo.list"),
+        "Installed Commands:\n  build  Build\n  audit\n  b  alias: build\n",
+    )
+    .expect("installed list");
+    let actual = combined();
+    assert_eq!(
+        actual
+            .subcommands
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        ["build", "audit"]
+    );
+    assert_eq!(actual.subcommands[0].description, "Compile a package");
+    assert_eq!(actual.subcommand_aliases, ["b"]);
+}
+
+#[test]
 fn colored_help_on_stderr_is_recognized_even_after_a_nonzero_exit() {
     let directory = tempfile::tempdir().expect("script directory");
     let tool = directory.path().join("demotool");
