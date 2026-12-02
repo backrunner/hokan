@@ -62,10 +62,14 @@ impl HistoryProvider {
         let Some(segments) = command_segment_words(command) else {
             return true;
         };
-        if let [segment] = segments.as_slice()
-            && !super::paths::single_path_is_plausible(context, command, &segment.words, aliases)
-        {
-            return false;
+        if let [segment] = segments.as_slice() {
+            // No subsequent segment can depend on this one's cwd or exit.
+            return super::paths::single_path_is_plausible(
+                context,
+                command,
+                &segment.words,
+                aliases,
+            ) && self.plausible_segment(context, &segment.words, last_exit_code, aliases);
         }
         let mut states = vec![HistoryFlowState {
             cwd: context.cwd.as_ref().clone(),
@@ -394,10 +398,7 @@ impl HistoryProvider {
         // typed. While that bounded background probe is pending, defer its
         // argument-bearing history rows instead of flashing unvalidated typo
         // commands for one frame and removing them on the help-cache refresh.
-        if !arguments.is_empty() && self.help.is_pending(command_word) {
-            return false;
-        }
-        true
+        arguments.is_empty() || !self.help.is_pending(command_word)
     }
 
     pub(super) fn plausible_function_argument(

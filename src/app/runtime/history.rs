@@ -29,11 +29,14 @@ pub(super) fn record_history(
     if !policy.allows(&command) {
         return Ok(());
     }
+    // Record the physical directory while it is known. A later symlink
+    // retarget must not move this execution into another project's history.
+    let cwd = std::fs::canonicalize(&state.cwd).unwrap_or_else(|_| state.cwd.clone());
     let event = HistoryEventV1 {
         event_id: Some(state.next_history_event_id()?),
         timestamp_ms,
         command: command.clone(),
-        cwd: state.cwd.to_str().map(|_| state.cwd.clone()),
+        cwd: cwd.to_str().is_some().then_some(cwd),
         shell: state.shell,
         exit_code,
         imported: false,

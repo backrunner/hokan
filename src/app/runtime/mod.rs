@@ -218,6 +218,11 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
     let mut kill_sent = false;
     let mut reap_deadline: Option<Instant> = None;
     while exit_status.is_none() {
+        let wait = state
+            .scheduler
+            .time_until_ready(Instant::now())
+            .unwrap_or(LOOP_TICK)
+            .min(LOOP_TICK);
         select! {
             recv(input_receiver) -> message => {
                 if let Ok(bytes) = message {
@@ -310,7 +315,7 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
                     }
                 }
             }
-            default(LOOP_TICK) => {}
+            default(wait) => {}
         }
 
         let now = Instant::now();

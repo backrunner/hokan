@@ -218,3 +218,62 @@ fn background_help_refresh_does_not_steal_owned_overlay_states() {
     assert_eq!(state.query_id, before, "AI-owned rows must not be replaced");
     assert_eq!(state.help_revision, state.help.revision());
 }
+
+#[test]
+fn configured_limit_keeps_the_first_globally_ranked_history_rows() {
+    use crate::completion::CompletionMode;
+    let directory = tempfile::tempdir().expect("directory");
+    let root = directory.path();
+    let cwd = root.join("logical");
+    std::os::unix::fs::symlink(root, &cwd).expect("logical cwd");
+    let paths = ConfigPaths {
+        config_file: root.join("config.toml"),
+        credentials_file: root.join("credentials.toml"),
+        specs_directory: root.join("specs"),
+        state_directory: root.join("state"),
+        cache_directory: root.join("cache"),
+    };
+    let mut history = HistoryIndex::default();
+    let policy = HistoryPolicy::new(1024, &[]).expect("policy");
+    for row in 0..30 {
+        history.ingest(
+            &format!("echo project-{row:02}"),
+            row,
+            ShellKind::Zsh,
+            Some(root),
+            Some(0),
+            &policy,
+        );
+    }
+    let history = Arc::new(RwLock::new(history));
+    let engine = |limit| {
+        let mut config = Config::default();
+        config.completion.max_candidates = limit;
+        build_engine(
+            &paths,
+            &Arc::new(config),
+            Arc::clone(&history),
+            Some(Arc::new(CommandPathCache::default())),
+        )
+        .0
+    };
+    let unlimited = engine(0);
+    let limited = engine(10);
+    for mode in [
+        CompletionMode::Normal,
+        CompletionMode::HistoryOnly,
+        CompletionMode::HistoryNavigation,
+    ] {
+        let text = "echo project-";
+        let snapshot =
+            BufferSnapshot::new(text, text.len(), BufferRevision::new(1), SyncQuality::Exact)
+                .expect("snapshot");
+        let context =
+            CompletionContext::new(QueryId::new(1), ShellKind::Zsh, cwd.clone(), snapshot)
+                .expect("context")
+                .with_mode(mode);
+        let all = unlimited.complete(&context).candidates;
+        assert_eq!(all.len(), 30, "{mode:?}");
+        assert_eq!(limited.complete(&context).candidates, all[..10], "{mode:?}");
+    }
+}

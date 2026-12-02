@@ -229,9 +229,10 @@ fn real_session_keeps_overlay_and_terminal_lifecycle_stable() {
     terminal.wait_for_screen(TAG_FILE);
     terminal.wait_for_clean_overlay("HK> sh ./alternate.s");
     terminal.write(b"\x1b");
-    // Wait for the standalone Escape to be consumed, even on a busy runner.
-    // A fixed sleep can merge it with `h` into zsh's Alt-h/run-help binding.
-    terminal.wait_for_screen_absent("Esc 关闭");
+    // A partial redraw can overwrite the footer text while the box is still
+    // visible. Wait for both edges to disappear before sending a separate h.
+    terminal.wait_for_screen_absent("╭");
+    terminal.wait_for_screen_absent("╯");
     terminal.write(b"h");
     terminal.wait_for_screen("HK> sh ./alternate.sh");
     let alternate_start = terminal.transcript.len();

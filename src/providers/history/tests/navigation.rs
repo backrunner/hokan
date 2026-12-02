@@ -388,3 +388,38 @@ fn every_builtin_can_establish_its_command_prefix() {
         "autoload"
     ));
 }
+
+#[test]
+fn superseding_a_history_scan_releases_the_worker_without_publishing_partial_rows() {
+    let root = tempfile::tempdir().expect("root");
+    let policy = HistoryPolicy::new(1024, &[]).expect("policy");
+    let mut index = HistoryIndex::default();
+    for row in 0..100 {
+        index.ingest(
+            &format!("echo row-{row}"),
+            row,
+            ShellKind::Zsh,
+            Some(root.path()),
+            Some(0),
+            &policy,
+        );
+    }
+    let mut engine = crate::completion::CompletionEngine::new(0, 8);
+    engine.register(provider_with_executables(index, &["echo"]));
+    let context = context_in(root.path(), "echo row-", CompletionMode::HistoryNavigation);
+    assert_eq!(engine.complete(&context).candidates.len(), 100);
+    let mut checks = 0;
+    let mut metrics = Vec::new();
+    engine.complete_incremental_with_metrics(
+        &context,
+        |_, _| panic!("superseded history scan published a batch"),
+        || {
+            checks += 1;
+            checks >= 12
+        },
+        |metric| metrics.push(metric),
+    );
+    assert_eq!(metrics.len(), 1);
+    assert!(metrics[0].cancelled);
+    assert_eq!(metrics[0].candidate_count, 0);
+}

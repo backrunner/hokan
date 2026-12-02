@@ -75,6 +75,14 @@ impl CandidateProvider for FilesystemProvider {
     }
 
     fn complete(&self, context: &CompletionContext) -> ProviderOutput {
+        self.complete_cancellable(context, &mut || false)
+    }
+
+    fn complete_cancellable(
+        &self,
+        context: &CompletionContext,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> ProviderOutput {
         if !self.applies(context) {
             return ProviderOutput::default();
         }
@@ -93,136 +101,173 @@ impl CandidateProvider for FilesystemProvider {
         let literal_root = request.literal_root;
         let scan_directory = &request.directory;
         let started = Instant::now();
-        let entries = match fs::read_dir(scan_directory) {
+        let entries = match searchable_directory_entries(scan_directory) {
             Ok(entries) => entries,
             Err(error) => {
-                return recovery::read_error(self, context, &slot, &error, started, literal_root);
+                return recovery::read_error(
+                    self,
+                    context,
+                    &slot,
+                    &error,
+                    started,
+                    literal_root,
+                    cancelled,
+                );
             }
         };
         let file_next_slot = request.file_next_slot;
         let execute_cd = self.cd_enter_behavior == CdEnterBehavior::Execute && request.cd_target;
         let show_hidden = self.show_hidden || basename.starts_with('.');
         let mut candidates = Vec::new();
-        let mut partial = false;
-        for (position, entry) in entries.enumerate() {
-            if position >= MAX_DIRECTORY_ENTRIES {
-                partial = true;
-                break;
-            }
-            if started.elapsed().as_millis() > DIRECTORY_BUDGET_MS {
-                partial = true;
-                break;
-            }
-            let Ok(entry) = entry else {
-                continue;
-            };
-            let path = entry.path();
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if (!show_hidden && name.starts_with('.')) || name.chars().any(char::is_control) {
-                continue;
-            }
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            // DirEntry metadata does not follow links. A symlink to a
-            // directory must still work with cd and directory continuation.
-            let metadata = if file_type.is_symlink() {
-                fs::metadata(&path)
-            } else {
-                entry.metadata()
-            }
-            .ok();
-            if metadata.is_none() && !file_type.is_symlink() {
-                continue;
-            }
-            let directory = metadata.as_ref().is_some_and(fs::Metadata::is_dir);
-            if !slot_accepts(slot.kind, &path, directory) {
-                continue;
-            }
-            let mut logical = format!("{directory_prefix}{name}");
-            // A leading dash makes the path look like a flag (`cd -foo/`);
-            // prefix `./` for directories and files alike.
-            if directory_prefix.is_empty() && logical.starts_with('-') {
-                logical.insert_str(0, "./");
-            }
-            if directory {
-                logical.push('/');
-            }
-            // The edit replaces the complete raw token, including any open quote.
-            let escaped = escape_path_with_root(&logical, context.shell, literal_root);
-            let replacement = format!("{}{}", slot.edit_prefix, escaped);
-            if replacement.is_empty() {
-                continue;
-            }
-            let executable = crate::platform::is_executable(&path);
-            let next_slot = if directory {
-                (!execute_cd).then_some(SlotKind::Path)
-            } else {
-                file_next_slot
-            };
-            let mut candidate = Candidate::new(
-                context.query_id,
-                &logical,
-                if directory && execute_cd {
-                    "切换到此目录"
-                } else if directory {
-                    "进入目录继续补全"
-                } else if matches!(slot.kind, SlotKind::Executable) {
-                    "当前目录中的可执行文件"
-                } else {
-                    "当前目录中的文件"
-                },
-                Some(TextEdit {
-                    range: context.parsed.replacement.clone(),
-                    replacement,
-                    cursor_after: CursorPlacement::End,
-                }),
-                next_slot.map_or(CandidateAction::Insert, |next_slot| {
-                    CandidateAction::InsertAndContinue { next_slot }
-                }),
-                CandidateSource::Filesystem,
+        let partial = scan_directory_entries(
+            entries,
+            slot.kind,
+            show_hidden,
+            started,
+            cancelled,
+            |name, path, directory| {
+                let mut logical = format!("{directory_prefix}{name}");
+                // A leading dash makes the path look like a flag (`cd -foo/`);
+                // prefix `./` for directories and files alike.
+                if directory_prefix.is_empty() && logical.starts_with('-') {
+                    logical.insert_str(0, "./");
+                }
                 if directory {
-                    CandidateKind::Directory
+                    logical.push('/');
+                }
+                // The edit replaces the complete raw token, including any open quote.
+                let escaped = escape_path_with_root(&logical, context.shell, literal_root);
+                let replacement = format!("{}{}", slot.edit_prefix, escaped);
+                if replacement.is_empty() {
+                    return;
+                }
+                let next_slot = if directory {
+                    (!execute_cd).then_some(SlotKind::Path)
                 } else {
-                    CandidateKind::File
-                },
-                next_slot.map_or(Completeness::Runnable, |slot| Completeness::NeedsInput {
-                    slot,
-                }),
-                RiskLevel::Low,
-                format!("fs:{}", path.display()),
-            );
-            candidate.score.cwd_affinity = 100;
-            candidate.score.spec_priority = match (slot.kind, directory, executable) {
-                (SlotKind::Executable, false, true) => 120,
-                (SlotKind::Executable, true, _) => 60,
-                // Descending is the norm at path-like slots: keep
-                // directories level with files instead of sinking them
-                // below the siblings the user drills through.
-                (SlotKind::Path | SlotKind::Directory | SlotKind::NewFile, true, _) => 80,
-                (_, true, _) => 50,
-                _ => 80,
-            };
-            candidates.push(candidate);
+                    file_next_slot
+                };
+                let mut candidate = Candidate::new(
+                    context.query_id,
+                    &logical,
+                    if directory && execute_cd {
+                        "切换到此目录"
+                    } else if directory {
+                        "进入目录继续补全"
+                    } else if matches!(slot.kind, SlotKind::Executable) {
+                        "当前目录中的可执行文件"
+                    } else {
+                        "当前目录中的文件"
+                    },
+                    Some(TextEdit {
+                        range: context.parsed.replacement.clone(),
+                        replacement,
+                        cursor_after: CursorPlacement::End,
+                    }),
+                    next_slot.map_or(CandidateAction::Insert, |next_slot| {
+                        CandidateAction::InsertAndContinue { next_slot }
+                    }),
+                    CandidateSource::Filesystem,
+                    if directory {
+                        CandidateKind::Directory
+                    } else {
+                        CandidateKind::File
+                    },
+                    next_slot.map_or(Completeness::Runnable, |slot| Completeness::NeedsInput {
+                        slot,
+                    }),
+                    RiskLevel::Low,
+                    format!("fs:{}", path.display()),
+                );
+                candidate.score.cwd_affinity = 100;
+                candidate.score.spec_priority = match (slot.kind, directory) {
+                    // slot_accepts already checked effective execute permission.
+                    (SlotKind::Executable, false) => 120,
+                    (SlotKind::Executable, true) => 60,
+                    // Descending is the norm at path-like slots: keep
+                    // directories level with files instead of sinking them
+                    // below the siblings the user drills through.
+                    (SlotKind::Path | SlotKind::Directory | SlotKind::NewFile, true) => 80,
+                    (_, true) => 50,
+                    _ => 80,
+                };
+                candidates.push(candidate);
+            },
+        );
+        if cancelled() {
+            return ProviderOutput::default();
         }
-        recovery::repair_basename(context, &slot, &mut candidates, started);
+        recovery::repair_basename(context, &slot, &mut candidates, started, cancelled);
         ProviderOutput {
             candidates,
             diagnostics: partial
-                .then_some(ProviderDiagnostic {
-                    provider: self.id(),
-                    code: "HK-FS-002",
-                    level: crate::completion::DiagnosticLevel::Info,
-                    message: format!(
-                        "partial directory results for {} (80 ms / 5000 entry budget)",
-                        scan_directory.display()
-                    ),
-                })
+                .then(|| partial_directory_diagnostic(self.id(), scan_directory))
                 .into_iter()
                 .collect(),
         }
+    }
+}
+
+pub(super) fn searchable_directory_entries(
+    directory: &std::path::Path,
+) -> std::io::Result<fs::ReadDir> {
+    // A readable directory can enumerate names even when its children cannot
+    // be looked up. Check search access once before relying on dirent types.
+    let entries = fs::read_dir(directory)?;
+    nix::unistd::access(directory, nix::unistd::AccessFlags::X_OK)?;
+    Ok(entries)
+}
+
+/// Visit eligible entries in a single live scan. Only symlinks need a
+/// target lookup to determine directory kind. Execute access is checked only
+/// for executable slots. Return true when the scan hit its budget.
+pub(super) fn scan_directory_entries(
+    entries: fs::ReadDir,
+    kind: SlotKind,
+    show_hidden: bool,
+    started: Instant,
+    cancelled: &mut dyn FnMut() -> bool,
+    mut visit: impl FnMut(&str, &std::path::Path, bool),
+) -> bool {
+    for (position, entry) in entries.enumerate() {
+        if cancelled() {
+            return false;
+        }
+        if position >= MAX_DIRECTORY_ENTRIES || started.elapsed().as_millis() > DIRECTORY_BUDGET_MS
+        {
+            return true;
+        }
+        let Ok(entry) = entry else { continue };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if (!show_hidden && name.starts_with('.')) || name.chars().any(char::is_control) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let directory = file_type.is_dir() || (file_type.is_symlink() && path.is_dir());
+        if slot_accepts(kind, &path, directory) {
+            visit(name, &path, directory);
+        }
+    }
+    false
+}
+
+pub(super) fn partial_directory_diagnostic(
+    provider: &'static str,
+    directory: &std::path::Path,
+) -> ProviderDiagnostic {
+    ProviderDiagnostic {
+        provider,
+        code: "HK-FS-002",
+        level: crate::completion::DiagnosticLevel::Info,
+        message: format!(
+            "partial directory results for {} ({DIRECTORY_BUDGET_MS} ms / {MAX_DIRECTORY_ENTRIES} entry budget)",
+            directory.display()
+        ),
     }
 }
 
@@ -1049,6 +1094,36 @@ mod tests {
         assert_eq!(
             candidate.edit.as_ref().expect("edit").replacement,
             "$PWD/'nested project/'"
+        );
+    }
+
+    #[test]
+    fn readable_but_unsearchable_directories_do_not_supply_file_rows() {
+        if nix::unistd::Uid::current().is_root() {
+            return;
+        }
+        let root = tempfile::tempdir().expect("root");
+        let dir = root.path().join("locked");
+        fs::create_dir(&dir).expect("directory");
+        fs::write(dir.join("listed"), b"").expect("file");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o400)).expect("deny traversal");
+        let output = provider(Arc::new(SpecRegistry::default())).complete(&context(
+            root.path(),
+            "cat locked/l",
+            1,
+        ));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("restore permissions");
+        assert!(
+            output
+                .candidates
+                .iter()
+                .all(|row| row.display.primary != "locked/listed")
+        );
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "HK-FS-001")
         );
     }
 

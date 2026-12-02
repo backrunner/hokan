@@ -32,14 +32,22 @@ impl<T> LatestFrameScheduler<T> {
     }
 
     pub fn take_ready(&mut self, now: Instant) -> Option<(FrameRevision, T)> {
-        if let Some(last_emitted) = self.last_emitted
-            && now.saturating_duration_since(last_emitted) < self.min_interval
-        {
+        if !self.time_until_ready(now)?.is_zero() {
             return None;
         }
         let pending = self.pending.take()?;
         self.last_emitted = Some(now);
         Some(pending)
+    }
+
+    /// Wake the runtime at the next eligible frame even if no PTY or input
+    /// event arrives. An idle scheduler needs no timer.
+    pub(crate) fn time_until_ready(&self, now: Instant) -> Option<Duration> {
+        self.pending.as_ref()?;
+        Some(self.last_emitted.map_or(Duration::ZERO, |last| {
+            self.min_interval
+                .saturating_sub(now.saturating_duration_since(last))
+        }))
     }
 
     /// Cancel queued drawing without allowing older revisions back in.

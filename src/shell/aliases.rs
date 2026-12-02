@@ -5,9 +5,9 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::UNIX_EPOCH,
 };
 
 use super::ShellKind;
@@ -16,11 +16,15 @@ const RC_FILE_MAX_BYTES: u64 = 1024 * 1024;
 const MAX_ENTRIES: usize = 512;
 /// Multi-line function bodies are accumulated only up to this size.
 const FUNCTION_BODY_MAX_BYTES: usize = 4 * 1024;
-/// `source` includes are followed exactly one level deep.
 const MAX_RC_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_INCLUDE_DEPTH: usize = 1;
 
-type CachedAliases = HashMap<ShellKind, (Vec<Fingerprint>, Arc<ShellAliases>)>;
+#[derive(Debug)]
+struct AliasSnapshot {
+    home: PathBuf,
+    directory: PathBuf,
+    watched: Vec<(PathBuf, Option<Fingerprint>)>,
+    aliases: Arc<ShellAliases>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AliasKind {
@@ -83,7 +87,7 @@ impl ShellAliases {
 
 #[derive(Debug, Default)]
 pub struct AliasCache {
-    cached: Mutex<CachedAliases>,
+    cached: Mutex<HashMap<ShellKind, AliasSnapshot>>,
     /// Test-only fixed set that bypasses rc discovery entirely.
     #[cfg(test)]
     fixed: Option<Arc<ShellAliases>>,
@@ -105,120 +109,127 @@ impl AliasCache {
         if let Some(fixed) = &self.fixed {
             return Arc::clone(fixed);
         }
-        let files = rc_files(shell);
-        let fingerprints: Vec<Fingerprint> = files.iter().map(|p| fingerprint(p)).collect();
-        if let Ok(cache) = self.cached.lock()
-            && let Some((cached_fp, aliases)) = cache.get(&shell)
-            && *cached_fp == fingerprints
-        {
-            return Arc::clone(aliases);
-        }
-        let aliases = Arc::new(load_aliases(shell, &files));
-        if let Ok(mut cache) = self.cached.lock() {
-            cache.insert(shell, (fingerprints, Arc::clone(&aliases)));
-        }
-        aliases
-    }
-}
-
-fn load_aliases(shell: ShellKind, files: &[PathBuf]) -> ShellAliases {
-    let mut aliases = ShellAliases::default();
-    for file in files {
-        let Ok(text) = crate::local_file::read_regular_text(file, MAX_RC_BYTES) else {
-            continue;
+        let Some(home) = std::env::home_dir() else {
+            return Arc::default();
         };
-        parse_rc_text(shell, &text, &mut aliases);
+        let directory = match shell {
+            ShellKind::Zsh => std::env::var_os("ZDOTDIR")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.clone()),
+            ShellKind::Bash => home.clone(),
+            ShellKind::Fish => std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"))
+                .join("fish"),
+        };
+        self.load_from(shell, &home, &directory)
     }
-    aliases
-}
 
-/// The rc files read for a shell, with one level of `source` includes
-/// resolved. Missing files are kept (their fingerprint is simply "absent").
-fn rc_files(shell: ShellKind) -> Vec<PathBuf> {
-    let Some(home) = std::env::home_dir() else {
-        return Vec::new();
-    };
-    let roots: Vec<PathBuf> = match shell {
-        ShellKind::Zsh => {
-            let zdotdir = std::env::var_os("ZDOTDIR")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.clone());
-            vec![
-                zdotdir.join(".zshenv"),
-                zdotdir.join(".zprofile"),
-                zdotdir.join(".zshrc"),
-            ]
+    fn load_from(&self, shell: ShellKind, home: &Path, directory: &Path) -> Arc<ShellAliases> {
+        let mut cache = self
+            .cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(snapshot) = cache.get(&shell)
+            && snapshot.home == home
+            && snapshot.directory == directory
+            && snapshot
+                .watched
+                .iter()
+                .all(|(path, stamp)| fingerprint(path) == *stamp)
+        {
+            return Arc::clone(&snapshot.aliases);
         }
-        ShellKind::Bash => vec![
-            home.join(".bashrc"),
-            home.join(".bash_aliases"),
-            home.join(".bash_profile"),
-        ],
-        ShellKind::Fish => {
-            let config = std::env::var_os("XDG_CONFIG_HOME")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".config"));
-            let fish = config.join("fish");
-            let mut files = vec![fish.join("config.fish")];
-            for directory in [fish.join("conf.d"), fish.join("functions")] {
-                if let Ok(entries) = fs::read_dir(&directory) {
-                    let mut paths: Vec<PathBuf> = entries
+
+        let mut watched = Vec::new();
+        let mut roots = match shell {
+            ShellKind::Zsh => vec![
+                directory.join(".zshenv"),
+                directory.join(".zprofile"),
+                directory.join(".zshrc"),
+            ],
+            ShellKind::Bash => vec![
+                directory.join(".bashrc"),
+                directory.join(".bash_aliases"),
+                directory.join(".bash_profile"),
+            ],
+            ShellKind::Fish => vec![directory.join("config.fish")],
+        };
+        if shell == ShellKind::Fish {
+            for dir in [directory.join("conf.d"), directory.join("functions")] {
+                watched.push((dir.clone(), fingerprint(&dir)));
+                if let Ok(entries) = fs::read_dir(dir) {
+                    let mut paths: Vec<_> = entries
                         .flatten()
                         .map(|entry| entry.path())
                         .filter(|path| path.extension().is_some_and(|ext| ext == "fish"))
                         .collect();
                     paths.sort();
-                    files.append(&mut paths);
-                }
-            }
-            files
-        }
-    };
-    let mut all = roots.clone();
-    let mut depth = 0;
-    let mut frontier = roots;
-    while depth < MAX_INCLUDE_DEPTH && !frontier.is_empty() {
-        depth += 1;
-        let mut next = Vec::new();
-        for file in &frontier {
-            let Ok(text) = crate::local_file::read_regular_text(file, MAX_RC_BYTES) else {
-                continue;
-            };
-            for include in parse_includes(&text, file.parent().unwrap_or(Path::new(""))) {
-                if !all.contains(&include) {
-                    all.push(include.clone());
-                    next.push(include);
+                    roots.extend(paths);
                 }
             }
         }
-        frontier = next;
+        let mut aliases = ShellAliases::default();
+        let mut includes = Vec::new();
+        for path in &roots {
+            watched.push((path.clone(), fingerprint(path)));
+            if let Ok(text) = crate::local_file::read_regular_text(path, MAX_RC_BYTES) {
+                parse_rc_text(shell, &text, &mut aliases);
+                for include in parse_includes(&text, path.parent().unwrap_or(directory), home) {
+                    if !roots.contains(&include) && !includes.contains(&include) {
+                        includes.push(include);
+                    }
+                }
+            }
+        }
+        // Preserve root-before-include precedence and the single include level.
+        for path in includes {
+            watched.push((path.clone(), fingerprint(&path)));
+            if let Ok(text) = crate::local_file::read_regular_text(&path, MAX_RC_BYTES) {
+                parse_rc_text(shell, &text, &mut aliases);
+            }
+        }
+        let aliases = Arc::new(aliases);
+        cache.insert(
+            shell,
+            AliasSnapshot {
+                home: home.to_owned(),
+                directory: directory.to_owned(),
+                watched,
+                aliases: Arc::clone(&aliases),
+            },
+        );
+        aliases
     }
-    all
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Fingerprint {
+    device: u64,
+    inode: u64,
     length: u64,
-    modified_ns: u128,
+    modified: (i64, i64),
+    changed: (i64, i64),
 }
 
-fn fingerprint(path: &Path) -> Fingerprint {
-    let metadata = fs::symlink_metadata(path);
-    Fingerprint {
-        length: metadata.as_ref().map_or(0, fs::Metadata::len),
-        modified_ns: metadata
-            .ok()
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |duration| duration.as_nanos()),
-    }
+fn fingerprint(path: &Path) -> Option<Fingerprint> {
+    // The reader follows symlinks, so changes to the target must invalidate
+    // the cache even when the symlink itself is untouched.
+    let meta = fs::metadata(path).ok()?;
+    Some(Fingerprint {
+        device: meta.dev(),
+        inode: meta.ino(),
+        length: meta.len(),
+        modified: (meta.mtime(), meta.mtime_nsec()),
+        changed: (meta.ctime(), meta.ctime_nsec()),
+    })
 }
 
 /// `source file` / `. file` lines, with `~`, `$HOME`, and paths relative to
 /// the sourcing file resolved. Anything else dynamic is skipped.
-fn parse_includes(text: &str, base: &Path) -> Vec<PathBuf> {
+fn parse_includes(text: &str, base: &Path, home: &Path) -> Vec<PathBuf> {
     text.lines()
         .filter_map(|line| {
             let line = line.trim();
@@ -230,19 +241,10 @@ fn parse_includes(text: &str, base: &Path) -> Vec<PathBuf> {
             if raw.contains('$') && !raw.starts_with("$HOME/") && !raw.starts_with("${HOME}/") {
                 return None;
             }
-            let expanded = raw
-                .strip_prefix("~/")
-                .map(|rest| std::env::home_dir().map(|home| home.join(rest)))
-                .or_else(|| {
-                    raw.strip_prefix("$HOME/")
-                        .map(|rest| std::env::home_dir().map(|home| home.join(rest)))
-                })
-                .or_else(|| {
-                    raw.strip_prefix("${HOME}/")
-                        .map(|rest| std::env::home_dir().map(|home| home.join(rest)))
-                })
-                .flatten()
-                .unwrap_or_else(|| base.join(raw));
+            let expanded = ["~/", "$HOME/", "${HOME}/"]
+                .iter()
+                .find_map(|prefix| raw.strip_prefix(prefix))
+                .map_or_else(|| base.join(raw), |rest| home.join(rest));
             Some(expanded)
         })
         .collect()
@@ -737,6 +739,40 @@ alias good='ok'
     }
 
     #[test]
+    fn cached_aliases_follow_edits_replaced_includes_and_fish_directory_changes() {
+        let temp = tempfile::tempdir().expect("root");
+        let root = temp.path();
+        let cache = AliasCache::default();
+        let load = |shell| cache.load_from(shell, root, root);
+        let rc = root.join(".zshrc");
+        fs::write(&rc, "source aliases\n").expect("rc");
+        let target = root.join("target");
+        fs::write(&target, "alias first='ls'\n").expect("aliases");
+        std::os::unix::fs::symlink(&target, root.join("aliases")).expect("symlink");
+        let first = load(ShellKind::Zsh);
+        assert!(first.contains("first"));
+        assert!(Arc::ptr_eq(&first, &load(ShellKind::Zsh)));
+        let replacement = root.join("replacement");
+        fs::write(&replacement, "alias other='ls'\n").expect("same size");
+        fs::rename(replacement, &target).expect("replace target");
+        let second = load(ShellKind::Zsh);
+        assert!(second.contains("other") && !second.contains("first"));
+        fs::write(&rc, "source missing\n").expect("different include");
+        assert!(load(ShellKind::Zsh).is_empty());
+        fs::write(root.join("missing"), "alias later='pwd'\n").expect("new include");
+        assert!(load(ShellKind::Zsh).contains("later"));
+
+        assert!(load(ShellKind::Fish).is_empty());
+        let functions = root.join("functions");
+        fs::create_dir(&functions).expect("functions");
+        let file = functions.join("hello.fish");
+        fs::write(&file, "function hello\n  echo hi\nend\n").expect("function");
+        assert!(load(ShellKind::Fish).contains("hello"));
+        fs::remove_file(file).expect("remove function");
+        assert!(!load(ShellKind::Fish).contains("hello"));
+    }
+
+    #[test]
     fn resolves_source_includes_one_level() {
         let home = std::env::home_dir().expect("home");
         let includes = parse_includes(
@@ -748,6 +784,7 @@ source ${HOME}/braced.zsh
 source $RANDOM/dynamic.zsh
 ",
             Path::new("/configs"),
+            &home,
         );
         assert!(includes.contains(&home.join(".aliases.zsh")));
         assert!(includes.contains(&PathBuf::from("/configs/extra.zsh")));

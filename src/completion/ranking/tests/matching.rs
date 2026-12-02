@@ -366,3 +366,16 @@ fn workspace_bonus_matches_display_primary_for_short_replacements() {
         "git bonus must apply via display.primary"
     );
 }
+
+#[test]
+fn unactivatable_grapheme_edits_never_take_a_ranked_slot() {
+    let text = "echo e\u{301}";
+    let context = buffer_context(text);
+    let mut split = history_candidate(&context, "e\u{301}x", text.len() - 2);
+    split.score.frecency = 200;
+    let valid = history_candidate(&context, "echo e\u{301}xyz", text.len());
+    assert_eq!(
+        rank_and_dedupe(&context, vec![split, valid.clone()], 1)[0].id,
+        valid.id
+    );
+}

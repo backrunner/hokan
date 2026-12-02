@@ -4,26 +4,57 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
-    sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 use nix::unistd::{AccessFlags, access};
 
 #[derive(Debug, Default)]
 pub struct CommandPathCache {
-    snapshot: RwLock<PathSnapshot>,
+    snapshot: RwLock<Arc<PathSnapshot>>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct PathSnapshot {
+pub(crate) struct PathSnapshot {
     search_path: Option<OsString>,
     commands: HashMap<String, PathBuf>,
+    // Sorted on the same Unicode lowercase spelling used by the ranker.
+    folded_names: Vec<(String, String)>,
+}
+
+impl PathSnapshot {
+    fn new(path: Option<&OsStr>, commands: HashMap<String, PathBuf>) -> Self {
+        let mut folded_names: Vec<_> = commands
+            .keys()
+            .map(|name| (name.to_lowercase(), name.clone()))
+            .collect();
+        folded_names.sort_unstable();
+        Self {
+            search_path: path.map(OsStr::to_owned),
+            commands,
+            folded_names,
+        }
+    }
+
+    pub(crate) fn contains(&self, command: &str) -> bool {
+        self.commands.contains_key(command)
+    }
+
+    pub(crate) fn prefix_names<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a str> {
+        let start = self
+            .folded_names
+            .partition_point(|(folded, _)| folded.as_str() < prefix);
+        self.folded_names[start..]
+            .iter()
+            .take_while(move |(folded, _)| folded.starts_with(prefix))
+            .map(|(_, name)| name.as_str())
+    }
 }
 
 impl Clone for CommandPathCache {
     fn clone(&self) -> Self {
         Self {
-            snapshot: RwLock::new(read(&self.snapshot).clone()),
+            snapshot: RwLock::new(self.snapshot()),
         }
     }
 }
@@ -37,10 +68,7 @@ impl CommandPathCache {
     #[must_use]
     pub fn from_path(path: Option<&OsStr>) -> Self {
         Self {
-            snapshot: RwLock::new(PathSnapshot {
-                search_path: path.map(OsStr::to_owned),
-                commands: scan_path(path),
-            }),
+            snapshot: RwLock::new(Arc::new(PathSnapshot::new(path, scan_path(path)))),
         }
     }
 
@@ -48,15 +76,12 @@ impl CommandPathCache {
     /// Also tracks PATH changes that leave the executable map unchanged:
     /// script interpreters and child programs need the shell's search path.
     pub fn refresh_from_path(&self, path: Option<&OsStr>) -> bool {
-        let scanned = PathSnapshot {
-            search_path: path.map(OsStr::to_owned),
-            commands: scan_path(path),
-        };
+        let commands = scan_path(path);
         let mut snapshot = write(&self.snapshot);
-        if *snapshot == scanned {
+        if snapshot.search_path.as_deref() == path && snapshot.commands == commands {
             return false;
         }
-        *snapshot = scanned;
+        *snapshot = Arc::new(PathSnapshot::new(path, commands));
         true
     }
 
@@ -67,7 +92,7 @@ impl CommandPathCache {
 
     #[must_use]
     pub fn contains(&self, command: &str) -> bool {
-        read(&self.snapshot).commands.contains_key(command)
+        read(&self.snapshot).contains(command)
     }
 
     #[must_use]
@@ -84,6 +109,14 @@ impl CommandPathCache {
             .commands
             .keys()
             .any(|command| command.len() > prefix.len() && command.starts_with(prefix))
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<PathSnapshot> {
+        Arc::clone(&read(&self.snapshot))
+    }
+
+    pub(crate) fn has_folded_prefix(&self, prefix: &str) -> bool {
+        read(&self.snapshot).prefix_names(prefix).next().is_some()
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -120,11 +153,11 @@ fn scan_path(path: Option<&std::ffi::OsStr>) -> HashMap<String, PathBuf> {
     commands
 }
 
-fn read(snapshot: &RwLock<PathSnapshot>) -> RwLockReadGuard<'_, PathSnapshot> {
+fn read(snapshot: &RwLock<Arc<PathSnapshot>>) -> RwLockReadGuard<'_, Arc<PathSnapshot>> {
     snapshot.read().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn write(snapshot: &RwLock<PathSnapshot>) -> RwLockWriteGuard<'_, PathSnapshot> {
+fn write(snapshot: &RwLock<Arc<PathSnapshot>>) -> RwLockWriteGuard<'_, Arc<PathSnapshot>> {
     snapshot.write().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -246,6 +279,28 @@ mod tests {
         assert_eq!(cache.search_path(), Some(changed.clone()));
         assert!(!cache.refresh_from_path(Some(&changed)));
         assert_eq!(cache.clone().search_path(), Some(changed));
+    }
+
+    #[test]
+    fn folded_prefix_lookup_retains_spelling_and_refreshes_atomically() {
+        let temp = tempfile::tempdir().expect("bin");
+        let executable = temp.path().join("İmageTool");
+        fs::write(&executable, "").expect("command");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).expect("mode");
+        let path = Some(temp.path().as_os_str());
+        let cache = CommandPathCache::from_path(path);
+        let first = cache.snapshot();
+        assert_eq!(
+            first
+                .prefix_names("İM".to_lowercase().as_str())
+                .collect::<Vec<_>>(),
+            ["İmageTool"]
+        );
+        fs::rename(executable, temp.path().join("draw")).expect("rename");
+        assert!(cache.refresh_from_path(path));
+        assert!(!cache.has_folded_prefix("i"));
+        assert!(cache.has_folded_prefix("dr"));
+        assert!(first.contains("İmageTool") && !first.contains("draw"));
     }
 
     #[test]

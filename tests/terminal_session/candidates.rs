@@ -452,3 +452,38 @@ fn git_suggests_immediately_and_uses_repository_state() {
     terminal.exit_shell();
     terminal.wait_until_exit();
 }
+
+/// Measure from writing the edit to seeing the matching file in the rendered
+/// overlay. Keep startup and clearing the previous line outside each sample.
+#[test]
+#[ignore = "manual release-mode zsh PTY latency benchmark"]
+fn file_recommendation_screen_latency() {
+    let (home, work) = fixture_directories();
+    for row in 0..2_000 {
+        fs::write(work.path().join(format!("sample-{row:04}-preview")), b"").expect("file");
+    }
+    let mut terminal = TerminalSession::spawn_hokan(home, work, 2);
+    terminal.wait_for_sync_replies(1);
+    terminal.wait_for_bare_row("HK>");
+    for pause in [Duration::ZERO, Duration::from_millis(50)] {
+        let mut samples = Vec::new();
+        for row in (0..2_000).step_by(50) {
+            let text = format!("cat sample-{row:04}-p");
+            let expected = format!("sample-{row:04}-preview");
+            terminal.settle(pause);
+            let start = Instant::now();
+            terminal.write(text.as_bytes());
+            terminal.wait_for_screen(&expected);
+            samples.push(start.elapsed());
+            terminal.write(b"\x15");
+            terminal.wait_for_bare_row("HK>");
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "2000-file zsh PTY, 40 edits, pause={pause:?}: p50={:?} p95={:?}",
+            samples[19], samples[37]
+        );
+    }
+    terminal.exit_shell();
+    terminal.wait_until_exit();
+}

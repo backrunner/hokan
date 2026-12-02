@@ -2,6 +2,7 @@ mod edit;
 mod lexer;
 mod quote;
 
+pub(crate) use edit::validate_edit_range;
 pub use edit::{EditError, apply_edit};
 pub(crate) use lexer::{
     EffectiveCommandKind, EffectiveCommandState, EnvironmentChange, command_query_option,

@@ -42,21 +42,29 @@ pub(super) fn repair_basename(
     slot: &FilesystemSlot<'_>,
     candidates: &mut [Candidate],
     started: Instant,
+    cancelled: &mut dyn FnMut() -> bool,
 ) {
-    if new_target(context, slot)
-        || candidates.iter().any(|candidate| {
-            crate::completion::match_quality(slot.prefix, &candidate.display.primary) > 0
-        })
-    {
+    if new_target(context, slot) {
         return;
     }
     let (_, typed) = split_prefix(slot.prefix);
+    let Some(spelling) = Spelling::new(typed) else {
+        return;
+    };
+    let folded_prefix = slot.prefix.to_lowercase();
+    let matcher = crate::completion::FoldedMatcher::new(&folded_prefix);
+    if candidates
+        .iter()
+        .any(|candidate| matcher.quality_for_text(&candidate.display.primary) > 0)
+    {
+        return;
+    }
     for candidate in candidates {
-        if started.elapsed().as_millis() > DIRECTORY_BUDGET_MS {
+        if cancelled() || started.elapsed().as_millis() > DIRECTORY_BUDGET_MS {
             break;
         }
         let (_, name) = split_prefix(candidate.display.primary.trim_end_matches('/'));
-        if let Some(distance) = spelling_distance(typed, name) {
+        if let Some(distance) = spelling.distance(name) {
             candidate.action = CandidateAction::CorrectPath;
             candidate.display.description = if candidate.kind == CandidateKind::Directory {
                 "修正目录名"
@@ -76,6 +84,7 @@ pub(super) fn read_error(
     error: &std::io::Error,
     started: Instant,
     literal_root: bool,
+    cancelled: &mut dyn FnMut() -> bool,
 ) -> ProviderOutput {
     let (directory, basename) = split_prefix(slot.prefix);
     if error.kind() == ErrorKind::NotFound && creates_parents(context) {
@@ -146,7 +155,10 @@ pub(super) fn read_error(
     }
 
     let mut parent = directory;
-    while parent.len() > root_len && started.elapsed().as_millis() <= DIRECTORY_BUDGET_MS {
+    while parent.len() > root_len
+        && !cancelled()
+        && started.elapsed().as_millis() <= DIRECTORY_BUDGET_MS
+    {
         parent = split_prefix(parent.trim_end_matches('/')).0;
         if parent.len() < root_len {
             break;
@@ -157,9 +169,11 @@ pub(super) fn read_error(
         };
         let remainder = &directory[parent.len()..];
         let (missing, suffix) = remainder.split_once('/').unwrap_or((remainder, ""));
-        if error.kind() == ErrorKind::NotFound {
+        if error.kind() == ErrorKind::NotFound
+            && let Some(spelling) = Spelling::new(missing)
+        {
             for entry in entries.take(MAX_DIRECTORY_ENTRIES) {
-                if started.elapsed().as_millis() > DIRECTORY_BUDGET_MS {
+                if cancelled() || started.elapsed().as_millis() > DIRECTORY_BUDGET_MS {
                     break;
                 }
                 let Ok(entry) = entry else {
@@ -173,7 +187,7 @@ pub(super) fn read_error(
                 {
                     continue;
                 }
-                let Some(distance) = spelling_distance(missing, &name) else {
+                let Some(distance) = spelling.distance(&name) else {
                     continue;
                 };
                 if !entry.path().is_dir() {
@@ -263,33 +277,45 @@ fn repair(
 /// Bounded optimal-string-alignment distance includes adjacent transpositions
 /// (projcets -> projects). Short names require one edit, longer names at most
 /// two. No recursive filesystem search or unbounded edit-distance matrix.
-fn spelling_distance(typed: &str, name: &str) -> Option<u8> {
-    let typed: Vec<_> = typed.to_lowercase().chars().take(65).collect();
-    let name: Vec<_> = name.to_lowercase().chars().take(65).collect();
-    if typed.len() < 3 || typed.len() > 64 || name.len() > 64 {
-        return None;
-    }
-    let limit = if typed.len() >= 8 { 2 } else { 1 };
-    if typed.len().abs_diff(name.len()) > limit {
-        return None;
-    }
-    let mut previous: Vec<usize> = (0..=name.len()).collect();
-    let mut before = previous.clone();
-    for (i, left) in typed.iter().enumerate() {
-        let mut row = vec![i + 1; name.len() + 1];
-        for (j, right) in name.iter().enumerate() {
-            row[j + 1] = (row[j] + 1)
-                .min(previous[j + 1] + 1)
-                .min(previous[j] + usize::from(left != right));
-            if i > 0 && j > 0 && *left == name[j - 1] && typed[i - 1] == *right {
-                row[j + 1] = row[j + 1].min(before[j - 1] + 1);
-            }
+struct Spelling {
+    typed: Vec<char>,
+    limit: usize,
+}
+
+impl Spelling {
+    fn new(typed: &str) -> Option<Self> {
+        let typed: Vec<_> = typed.to_lowercase().chars().take(65).collect();
+        if !(3..=64).contains(&typed.len()) {
+            return None;
         }
-        before = previous;
-        previous = row;
+        let limit = if typed.len() >= 8 { 2 } else { 1 };
+        Some(Self { typed, limit })
     }
-    let distance = previous[name.len()];
-    (distance > 0 && distance <= limit).then_some(distance as u8)
+
+    fn distance(&self, name: &str) -> Option<u8> {
+        let name: Vec<_> = name.to_lowercase().chars().take(65).collect();
+        if name.len() > 64 || self.typed.len().abs_diff(name.len()) > self.limit {
+            return None;
+        }
+        let mut previous: [u8; 65] = std::array::from_fn(|column| column as u8);
+        let mut before = previous;
+        let mut row = [0; 65];
+        for (i, left) in self.typed.iter().enumerate() {
+            row[0] = (i + 1) as u8;
+            for (j, right) in name.iter().enumerate() {
+                row[j + 1] = (row[j] + 1)
+                    .min(previous[j + 1] + 1)
+                    .min(previous[j] + u8::from(left != right));
+                if i > 0 && j > 0 && *left == name[j - 1] && self.typed[i - 1] == *right {
+                    row[j + 1] = row[j + 1].min(before[j - 1] + 1);
+                }
+            }
+            std::mem::swap(&mut before, &mut previous);
+            std::mem::swap(&mut previous, &mut row);
+        }
+        let distance = previous[name.len()];
+        (distance > 0 && usize::from(distance) <= self.limit).then_some(distance)
+    }
 }
 
 #[cfg(test)]
@@ -407,6 +433,8 @@ mod tests {
 
     #[test]
     fn distance_is_conservative_and_unicode_aware() {
+        let spelling_distance =
+            |typed: &str, name: &str| Spelling::new(typed).and_then(|s| s.distance(name));
         assert_eq!(spelling_distance("projcets", "projects"), Some(1));
         assert_eq!(spelling_distance("文档目录", "文件目錄"), None);
         assert_eq!(spelling_distance("文档目绿", "文档目录"), Some(1));

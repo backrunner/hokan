@@ -1,8 +1,5 @@
 use std::sync::Arc;
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt as _;
-
 use crate::{
     completion::{
         Candidate, CandidateAction, CandidateKind, CandidateProvider, CandidateSource,
@@ -18,36 +15,18 @@ use crate::{
 /// what it actually runs; alias rows outrank plain PATH rows so the user's
 /// own definition wins the dedupe when names collide.
 pub struct AliasProvider {
-    source: AliasSource,
-}
-
-enum AliasSource {
-    Cache(Arc<AliasCache>),
-    #[cfg(test)]
-    Fixed(crate::shell::ShellAliases),
+    cache: Arc<AliasCache>,
 }
 
 impl AliasProvider {
     #[must_use]
     pub fn new(cache: Arc<AliasCache>) -> Self {
-        Self {
-            source: AliasSource::Cache(cache),
-        }
+        Self { cache }
     }
 
     #[cfg(test)]
     fn fixed(aliases: crate::shell::ShellAliases) -> Self {
-        Self {
-            source: AliasSource::Fixed(aliases),
-        }
-    }
-
-    fn aliases(&self, shell: crate::shell::ShellKind) -> crate::shell::ShellAliases {
-        match &self.source {
-            AliasSource::Cache(cache) => cache.load(shell).as_ref().clone(),
-            #[cfg(test)]
-            AliasSource::Fixed(aliases) => aliases.clone(),
-        }
+        Self::new(Arc::new(AliasCache::new_fixed(aliases)))
     }
 }
 
@@ -63,10 +42,18 @@ impl CandidateProvider for AliasProvider {
     }
 
     fn complete(&self, context: &CompletionContext) -> ProviderOutput {
+        self.complete_cancellable(context, &mut || false)
+    }
+
+    fn complete_cancellable(
+        &self,
+        context: &CompletionContext,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> ProviderOutput {
         // Argument slots win: `proj ` is both "command position" by word
         // count and the function's first-argument slot.
         if let Some((function_name, slot)) = self.function_arg_slot(context) {
-            return self.complete_argument(context, &function_name, &slot);
+            return self.complete_argument(context, &function_name, &slot, cancelled);
         }
         if at_command_position(context) || crate::providers::shell_symbol_argument_position(context)
         {
@@ -78,25 +65,29 @@ impl CandidateProvider for AliasProvider {
 
 impl AliasProvider {
     fn complete_commands(&self, context: &CompletionContext) -> ProviderOutput {
-        let aliases = self.aliases(context.shell);
+        let aliases = self.cache.load(context.shell);
         if aliases.is_empty() {
             return ProviderOutput::default();
         }
         let query = context.parsed.current_prefix.as_str();
         let folded_query = query.to_lowercase();
+        let querying = crate::providers::shell_symbol_argument_position(context);
         let candidates = aliases
             .names()
             .filter(|name| query.is_empty() || name.to_lowercase().starts_with(&folded_query))
             .map(|name| {
                 let entry = aliases.get(name).expect("name from the same map");
-                let querying = crate::providers::shell_symbol_argument_position(context);
                 let replacement = name.to_owned();
-                let resulting = crate::parser::apply_edit(
-                    &context.buffer.text,
-                    context.parsed.replacement.clone(),
-                    &replacement,
-                )
-                .unwrap_or_else(|_| replacement.clone());
+                let display = if querying {
+                    crate::parser::apply_edit(
+                        &context.buffer.text,
+                        context.parsed.replacement.clone(),
+                        &replacement,
+                    )
+                    .unwrap_or_else(|_| replacement.clone())
+                } else {
+                    name.to_owned()
+                };
                 let description = match (&entry.kind, &entry.expansion) {
                     (AliasKind::Alias, Some(expansion)) => truncate(expansion, 60),
                     (AliasKind::Abbreviation, Some(expansion)) => {
@@ -106,7 +97,7 @@ impl AliasProvider {
                     _ => "rc 文件中定义的别名".to_owned(),
                 };
                 let risk = if querying {
-                    crate::safety::classify_command(&resulting).level
+                    crate::safety::classify_command(&display).level
                 } else {
                     entry
                         .expansion
@@ -117,7 +108,7 @@ impl AliasProvider {
                 };
                 let mut candidate = Candidate::new(
                     context.query_id,
-                    if querying { resulting } else { name.to_owned() },
+                    display,
                     description,
                     Some(TextEdit {
                         range: context.parsed.replacement.clone(),
@@ -154,7 +145,7 @@ impl AliasProvider {
             return None;
         }
         let name = context.command()?;
-        let aliases = self.aliases(context.shell);
+        let aliases = self.cache.load(context.shell);
         let entry = aliases.get(name)?;
         if entry.kind != AliasKind::Function {
             return None;
@@ -168,6 +159,7 @@ impl AliasProvider {
         context: &CompletionContext,
         function_name: &str,
         slot: &FunctionSlot,
+        cancelled: &mut dyn FnMut() -> bool,
     ) -> ProviderOutput {
         let fixed_base = slot.base.as_ref().map(|base| {
             if base.is_absolute() {
@@ -185,7 +177,8 @@ impl AliasProvider {
             || super::filesystem::scan_directory_for(&base, directory_prefix),
             |base| base.join(directory_prefix.trim_start_matches('/')),
         );
-        let Ok(entries) = std::fs::read_dir(&scan_directory) else {
+        let started = std::time::Instant::now();
+        let Ok(entries) = super::filesystem::searchable_directory_entries(&scan_directory) else {
             return ProviderOutput::default();
         };
         let noun = match slot.kind {
@@ -197,48 +190,18 @@ impl AliasProvider {
             .as_ref()
             .map_or_else(|| "当前目录".to_owned(), |base| base.display().to_string());
         let mut names: Vec<(String, bool)> = Vec::new();
-        for entry in entries.flatten().take(1_000) {
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if (!basename.starts_with('.') && name.starts_with('.'))
-                || name.chars().any(char::is_control)
-            {
-                continue;
-            }
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            let metadata = if file_type.is_symlink() {
-                std::fs::metadata(entry.path())
-            } else {
-                entry.metadata()
-            }
-            .ok();
-            if metadata.is_none() && !file_type.is_symlink() {
-                continue;
-            }
-            let is_dir =
-                metadata.as_ref().is_some_and(std::fs::Metadata::is_dir) || file_type.is_dir();
-            let accepted = match slot.kind {
-                SlotKind::Directory | SlotKind::NewFile => is_dir,
-                SlotKind::File | SlotKind::Path => true,
-                SlotKind::Executable => {
-                    is_dir
-                        || metadata.is_some_and(|metadata| {
-                            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-                        })
-                }
-                SlotKind::Process | SlotKind::Interface | SlotKind::Port | SlotKind::Value => false,
-            };
-            if accepted {
-                names.push((name, is_dir));
-            }
-        }
+        let partial = super::filesystem::scan_directory_entries(
+            entries,
+            slot.kind,
+            basename.starts_with('.'),
+            started,
+            cancelled,
+            |name, _, is_dir| names.push((name.to_owned(), is_dir)),
+        );
         names.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        names.truncate(500);
         let candidates = names
             .into_iter()
+            .take_while(|_| !cancelled())
             .map(|(name, is_dir)| {
                 let mut logical = format!("{directory_prefix}{name}");
                 let traversable = is_dir && slot.kind != SlotKind::Directory;
@@ -289,7 +252,12 @@ impl AliasProvider {
             .collect();
         ProviderOutput {
             candidates,
-            diagnostics: Vec::new(),
+            diagnostics: partial
+                .then(|| {
+                    super::filesystem::partial_directory_diagnostic(self.id(), &scan_directory)
+                })
+                .into_iter()
+                .collect(),
         }
     }
 }
@@ -529,6 +497,26 @@ mod tests {
             "api",
             "the fill is the bare entry name — the function joins the base"
         );
+    }
+
+    #[test]
+    fn inferred_slots_retain_late_matching_names_before_the_global_limit() {
+        let root = tempfile::tempdir().expect("base");
+        for row in 0..650 {
+            std::fs::create_dir(root.path().join(format!("project-{row:03}"))).expect("dir");
+        }
+        let mut aliases = ShellAliases::default();
+        crate::shell::parse_rc_text(
+            ShellKind::Zsh,
+            &format!("proj() {{ cd {}/$1; }}\n", root.path().display()),
+            &mut aliases,
+        );
+        let mut engine = CompletionEngine::new(10, 6);
+        engine.register(AliasProvider::fixed(aliases));
+        let output = engine.complete(&context("proj project-64"));
+        assert_eq!(output.candidates.len(), 10);
+        assert_eq!(output.candidates[0].display.primary, "project-640");
+        assert_eq!(output.candidates[9].display.primary, "project-649");
     }
 
     #[test]

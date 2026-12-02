@@ -211,7 +211,8 @@ pub(super) fn build_engine(
                 Arc::clone(&specs),
                 Arc::clone(&help),
             )
-            .with_navigation_limit(config.completion.max_candidates)
+            // The engine applies the global limit after cross-source dedupe,
+            // transition scoring and removal of edits that add nothing.
             .with_project_cache(projects),
         );
     }

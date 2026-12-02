@@ -1,7 +1,8 @@
 use std::{
     cmp::Ordering,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, hash_map::Entry},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use regex::Regex;
@@ -55,7 +56,17 @@ pub struct HistoryRecord {
     /// Exit code of the most recent run with a known exit code; `None` when
     /// the record came from an import or a shell that reported none.
     pub last_exit_code: Option<i32>,
-    search_key: String,
+    pub(crate) search_key: Arc<str>,
+}
+
+impl HistoryRecord {
+    pub(crate) fn failed_penalty(&self) -> i16 {
+        if is_failed_exit(self.last_exit_code) {
+            150
+        } else {
+            0
+        }
+    }
 }
 
 /// A run counts as failed when its exit code is known, non-zero, and not 130
@@ -101,20 +112,26 @@ struct DirectoryUsage {
     last_used_ms: i64,
 }
 
-struct RankedRecord<'a> {
-    record: &'a HistoryRecord,
+pub(crate) struct RankedRecord<'a> {
+    pub(crate) record: &'a HistoryRecord,
     quality: i16,
-    frecency: i16,
-    cwd_affinity: i16,
+    pub(crate) frecency: i16,
+    pub(crate) cwd_affinity: i16,
 }
+
+/// (Folded display spelling, normalized record key), ordered for prefix scans.
+type DirectoryCommands = BTreeSet<(Arc<str>, Arc<str>)>;
 
 #[derive(Clone, Debug, Default)]
 pub struct HistoryIndex {
-    records: HashMap<String, HistoryRecord>,
+    records: HashMap<Arc<str>, HistoryRecord>,
+    /// Only rows with a known last cwd participate in shell recommendations.
+    /// The second key distinguishes records with the same lowercase spelling.
+    by_directory: HashMap<PathBuf, DirectoryCommands>,
     /// Successful usage counts for each normalized command, partitioned by
     /// the directory in which it was executed. Imported history normally has
     /// no cwd and therefore does not contribute to project-local ranking.
-    cwd_usage: HashMap<String, HashMap<PathBuf, DirectoryUsage>>,
+    cwd_usage: HashMap<Arc<str>, HashMap<PathBuf, DirectoryUsage>>,
     /// Canonicalizing every event in a large history log is expensive. Cache
     /// the result per distinct cwd while retaining nonexistent old paths as
     /// they were recorded.
@@ -195,31 +212,13 @@ impl HistoryIndex {
         if !policy.allows(command) {
             return false;
         }
-        let normalized = normalize(command);
+        let normalized: Arc<str> = normalize(command).into();
         let normalized_cwd = cwd.map(|cwd| self.normalized_cwd(cwd));
         self.record_transition(shell, command);
-        let record = self
-            .records
-            .entry(normalized.clone())
-            .or_insert_with(|| HistoryRecord {
-                command: command.trim_start_matches([' ', '\t']).to_owned(),
-                count: 0,
-                last_used_ms: timestamp_ms,
-                shell,
-                last_cwd: normalized_cwd.clone(),
-                multiline: command.contains('\n'),
-                last_exit_code: exit_code,
-                search_key: command.trim().to_lowercase(),
-            });
-        // Failed runs refresh recency but do not build frequency: a command
-        // that keeps failing is not a command worth recommending more.
-        if !is_failed_exit(exit_code) {
-            record.count = record.count.saturating_add(occurrences);
-        }
         if let Some(cwd) = normalized_cwd.as_deref() {
             let usage = self
                 .cwd_usage
-                .entry(normalized)
+                .entry(Arc::clone(&normalized))
                 .or_default()
                 .entry(cwd.to_owned())
                 .or_default();
@@ -228,16 +227,96 @@ impl HistoryIndex {
             }
             usage.last_used_ms = usage.last_used_ms.max(timestamp_ms);
         }
-        if timestamp_ms >= record.last_used_ms {
-            record.command = command.trim_start_matches([' ', '\t']).to_owned();
-            record.last_used_ms = timestamp_ms;
-            record.shell = shell;
-            record.last_cwd = normalized_cwd.clone();
-            record.multiline = command.contains('\n');
-            record.last_exit_code = exit_code;
-            record.search_key = command.trim().to_lowercase();
-        }
+        let folded = command.trim().to_lowercase();
+        let search_key = if folded == normalized.as_ref() {
+            Arc::clone(&normalized)
+        } else {
+            folded.into()
+        };
+        self.merge_record(
+            normalized,
+            HistoryRecord {
+                command: command.trim_start_matches([' ', '\t']).to_owned(),
+                // Failed commands refresh recency but do not build frequency.
+                count: if is_failed_exit(exit_code) {
+                    0
+                } else {
+                    occurrences
+                },
+                last_used_ms: timestamp_ms,
+                shell,
+                last_cwd: normalized_cwd,
+                multiline: command.contains('\n'),
+                last_exit_code: exit_code,
+                search_key,
+            },
+            u64::saturating_add,
+        );
         true
+    }
+
+    // Both live ingestion and absolute replay must move the prefix index
+    // with the winning spelling/cwd, including moves to or from unknown cwd.
+    fn merge_record(
+        &mut self,
+        normalized: Arc<str>,
+        mut incoming: HistoryRecord,
+        merge_count: fn(u64, u64) -> u64,
+    ) {
+        let entry = self.records.entry(normalized);
+        let key = Arc::clone(entry.key());
+        let record = match entry {
+            Entry::Occupied(mut entry) => {
+                let old = entry.get_mut();
+                old.count = merge_count(old.count, incoming.count);
+                if old.last_used_ms > incoming.last_used_ms {
+                    return;
+                }
+                incoming.count = old.count;
+                if old.search_key == incoming.search_key {
+                    incoming.search_key = Arc::clone(&old.search_key);
+                    if old.last_cwd == incoming.last_cwd {
+                        *old = incoming;
+                        return;
+                    }
+                }
+                if let Some(cwd) = &old.last_cwd
+                    && let Some(keys) = self.by_directory.get_mut(cwd)
+                {
+                    keys.remove(&(Arc::clone(&old.search_key), Arc::clone(&key)));
+                    if keys.is_empty() {
+                        self.by_directory.remove(cwd);
+                    }
+                }
+                entry.insert(incoming);
+                entry.into_mut()
+            }
+            Entry::Vacant(entry) => entry.insert(incoming),
+        };
+        if let Some(cwd) = &record.last_cwd {
+            self.by_directory
+                .entry(cwd.clone())
+                .or_default()
+                .insert((Arc::clone(&record.search_key), key));
+        }
+    }
+
+    pub(crate) fn directory_records<'a>(
+        &'a self,
+        cwd: &Path,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = &'a HistoryRecord> {
+        self.by_directory
+            .get(cwd)
+            .into_iter()
+            .flat_map(move |keys| keys.range((Arc::from(prefix), Arc::from(""))..))
+            .take_while(move |(folded, _)| folded.starts_with(prefix))
+            .map(|(_, key)| &self.records[key])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unknown_directory_records(&self) -> impl Iterator<Item = &HistoryRecord> {
+        self.records.values().filter(|row| row.last_cwd.is_none())
     }
 
     fn record_transition(&mut self, shell: ShellKind, command: &str) {
@@ -270,26 +349,27 @@ impl HistoryIndex {
     /// count/max_count_for_previous * 200 (capped at 200).
     #[must_use]
     pub fn transition_score(&self, previous: &str, candidate: &str) -> i16 {
-        let previous = command_skeleton(previous);
-        let candidate = command_skeleton(candidate);
-        if previous.is_empty() || candidate.is_empty() {
-            return 0;
+        self.transition_scorer(previous)(candidate)
+    }
+
+    pub(crate) fn transition_scorer(&self, previous: &str) -> impl Fn(&str) -> i16 + use<'_> {
+        let successors = self.transitions.get(&command_skeleton(previous));
+        let max = successors
+            .and_then(|counts| counts.values().copied().max())
+            .unwrap_or(1)
+            .max(1);
+        move |candidate| {
+            successors
+                .and_then(|counts| counts.get(&command_skeleton(candidate)))
+                .map_or(0, |count| (count.saturating_mul(200) / max).min(200) as i16)
         }
-        let Some(successors) = self.transitions.get(&previous) else {
-            return 0;
-        };
-        let Some(&count) = successors.get(&candidate) else {
-            return 0;
-        };
-        let max = successors.values().copied().max().unwrap_or(1).max(1);
-        (count.saturating_mul(200) / max).min(200) as i16
     }
 
     /// Usage-based frecency of an exact command line, matching `search`'s
     /// scoring. 0 when the command was never recorded.
     #[must_use]
     pub fn usage_frecency(&self, command: &str, now_ms: i64) -> i16 {
-        let Some(record) = self.records.get(&normalize(command)) else {
+        let Some(record) = self.records.get(normalize(command).as_str()) else {
             return 0;
         };
         frecency_score(record.last_used_ms, record.count, now_ms)
@@ -308,7 +388,7 @@ impl HistoryIndex {
         now_ms: i64,
     ) -> i16 {
         let normalized = normalize(command);
-        let Some(usages) = self.cwd_usage.get(&normalized) else {
+        let Some(usages) = self.cwd_usage.get(normalized.as_str()) else {
             return 0;
         };
         let mut count = 0_u64;
@@ -331,19 +411,7 @@ impl HistoryIndex {
             incoming.ingest_event(event, policy);
         }
         for (normalized, incoming) in incoming.records {
-            match self.records.get_mut(&normalized) {
-                Some(existing) => {
-                    existing.count = existing.count.max(incoming.count);
-                    if incoming.last_used_ms >= existing.last_used_ms {
-                        let count = existing.count;
-                        *existing = incoming;
-                        existing.count = count;
-                    }
-                }
-                None => {
-                    self.records.insert(normalized, incoming);
-                }
-            }
+            self.merge_record(normalized, incoming, u64::max);
         }
         for (normalized, incoming_usages) in incoming.cwd_usage {
             let usages = self.cwd_usage.entry(normalized).or_default();
@@ -382,97 +450,53 @@ impl HistoryIndex {
         cwd: &Path,
         now_ms: i64,
         limit: usize,
-        mut predicate: impl FnMut(&HistoryRecord) -> bool,
+        predicate: impl FnMut(&HistoryRecord) -> bool,
     ) -> Vec<HistoryMatch> {
-        if limit == 0 {
-            return Vec::new();
-        }
-        let query = query.to_lowercase();
-        let matcher = FoldedMatcher::new(&query);
-        let mut ranked: Vec<_> = self
-            .records
-            .values()
-            .filter(|record| !record.multiline)
-            .filter_map(|record| {
-                let quality = matcher.quality(&record.search_key);
-                if !query.is_empty() && quality == 0 {
-                    return None;
-                }
-                if !predicate(record) {
-                    return None;
-                }
-                let age_hours = now_ms.saturating_sub(record.last_used_ms).max(0) / 3_600_000;
-                let recency = 150_i64.saturating_sub(age_hours.min(150));
-                let frequency = (record.count.min(50) * 2) as i64;
-                Some(RankedRecord {
-                    record,
-                    quality,
-                    frecency: (recency + frequency).min(200) as i16,
-                    cwd_affinity: if record.last_cwd.as_deref() == Some(cwd) {
-                        100
-                    } else {
-                        0
-                    },
-                })
-            })
-            .collect();
-        if ranked.len() > limit {
-            ranked.select_nth_unstable_by(limit, compare_ranked);
-            ranked.truncate(limit);
-        }
-        ranked.sort_by(compare_ranked);
-        ranked
-            .into_iter()
-            .map(|ranked| HistoryMatch {
-                record: ranked.record.clone(),
-                quality: ranked.quality,
-                frecency: ranked.frecency,
-                cwd_affinity: ranked.cwd_affinity,
-                failed_penalty: if is_failed_exit(ranked.record.last_exit_code) {
-                    150
-                } else {
-                    0
-                },
-            })
-            .collect()
+        Self::rank_records(
+            self.records.values(),
+            query,
+            cwd,
+            now_ms,
+            limit,
+            false,
+            predicate,
+        )
+        .into_iter()
+        .map(|ranked| HistoryMatch {
+            record: ranked.record.clone(),
+            quality: ranked.quality,
+            frecency: ranked.frecency,
+            cwd_affinity: ranked.cwd_affinity,
+            failed_penalty: ranked.record.failed_penalty(),
+        })
+        .collect()
     }
 
-    /// Search history for shell-style Up/Down recall. The caller supplies the
-    /// contextual filter, while the result order is strictly newest-first;
-    /// frequency and fuzzy quality must not move an older command above a
-    /// more recent one.
-    pub(crate) fn search_recent_filtered(
-        &self,
+    pub(crate) fn rank_records<'a>(
+        records: impl Iterator<Item = &'a HistoryRecord>,
         query: &str,
         cwd: &Path,
         now_ms: i64,
         limit: usize,
+        recent_first: bool,
         mut predicate: impl FnMut(&HistoryRecord) -> bool,
-    ) -> Vec<HistoryMatch> {
+    ) -> Vec<RankedRecord<'a>> {
         if limit == 0 {
             return Vec::new();
         }
         let query = query.to_lowercase();
         let matcher = FoldedMatcher::new(&query);
-        let mut ranked: Vec<_> = self
-            .records
-            .values()
+        let mut ranked: Vec<_> = records
             .filter(|record| !record.multiline)
             .filter_map(|record| {
                 let quality = matcher.quality(&record.search_key);
-                if !query.is_empty() && quality == 0 {
+                if quality == 0 || !predicate(record) {
                     return None;
                 }
-                if !predicate(record) {
-                    return None;
-                }
-                let age_hours = now_ms.saturating_sub(record.last_used_ms).max(0) / 3_600_000;
-                let recency = 150_i64.saturating_sub(age_hours.min(150));
-                let frequency = (record.count.min(50) * 2) as i64;
                 Some(RankedRecord {
                     record,
                     quality,
-                    frecency: (recency + frequency).min(200) as i16,
+                    frecency: frecency_score(record.last_used_ms, record.count, now_ms),
                     cwd_affinity: if record.last_cwd.as_deref() == Some(cwd) {
                         100
                     } else {
@@ -481,28 +505,17 @@ impl HistoryIndex {
                 })
             })
             .collect();
-        ranked.sort_by(|left, right| {
-            right
-                .record
-                .last_used_ms
-                .cmp(&left.record.last_used_ms)
-                .then_with(|| left.record.command.cmp(&right.record.command))
-        });
-        ranked.truncate(limit);
+        let compare = if recent_first {
+            compare_recent
+        } else {
+            compare_ranked
+        };
+        if ranked.len() > limit {
+            ranked.select_nth_unstable_by(limit, compare);
+            ranked.truncate(limit);
+        }
+        ranked.sort_unstable_by(compare);
         ranked
-            .into_iter()
-            .map(|ranked| HistoryMatch {
-                record: ranked.record.clone(),
-                quality: ranked.quality,
-                frecency: ranked.frecency,
-                cwd_affinity: ranked.cwd_affinity,
-                failed_penalty: if is_failed_exit(ranked.record.last_exit_code) {
-                    150
-                } else {
-                    0
-                },
-            })
-            .collect()
     }
 
     #[must_use]
@@ -514,6 +527,14 @@ impl HistoryIndex {
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
+}
+
+fn compare_recent(left: &RankedRecord<'_>, right: &RankedRecord<'_>) -> Ordering {
+    right
+        .record
+        .last_used_ms
+        .cmp(&left.record.last_used_ms)
+        .then_with(|| left.record.command.cmp(&right.record.command))
 }
 
 fn compare_ranked(left: &RankedRecord<'_>, right: &RankedRecord<'_>) -> Ordering {
@@ -537,14 +558,11 @@ fn normalize_history_cwd(cwd: &Path) -> PathBuf {
 }
 
 fn looks_sensitive(command: &str) -> bool {
-    let lower = command.to_ascii_lowercase();
-    // Flags appear in both `--api-key=` and `--api_key=` spellings; normalize
-    // dashes (in the command and the markers) so one list covers both.
-    let normalized = lower.replace('-', "_");
-    let marker = [
-        "--password",
-        "--passwd",
-        "--token",
+    // The markers use the same underscore spelling as the normalized input.
+    const MARKERS: &[&str] = &[
+        "__password",
+        "__passwd",
+        "__token",
         "password=",
         "passwd=",
         "token=",
@@ -557,10 +575,9 @@ fn looks_sensitive(command: &str) -> bool {
         "cookie:",
         "private_key=",
         "secret_access_key",
-    ]
-    .iter()
-    .any(|marker| normalized.contains(&marker.replace('-', "_")));
-    marker || contains_url_credentials(&lower)
+    ];
+    let normalized = command.to_ascii_lowercase().replace('-', "_");
+    MARKERS.iter().any(|marker| normalized.contains(marker)) || contains_url_credentials(command)
 }
 
 fn contains_url_credentials(command: &str) -> bool {
@@ -944,6 +961,71 @@ mod tests {
             100,
             "global history frequency remains backward compatible"
         );
+    }
+
+    #[test]
+    fn scoped_prefix_index_agrees_with_a_scan_after_ingest_and_replay() {
+        let root = tempfile::tempdir().expect("root");
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        let policy = HistoryPolicy::new(1024, &[]).expect("policy");
+        let mut index = HistoryIndex::default();
+        let check = |index: &HistoryIndex| {
+            for cwd in [&a, &b] {
+                for prefix in ["", "éc", "écho ", "écho  ", "missing"] {
+                    let mut scan: Vec<_> = index
+                        .records
+                        .values()
+                        .filter(|row| {
+                            row.last_cwd.as_ref() == Some(cwd)
+                                && row.command.trim().to_lowercase().starts_with(prefix)
+                        })
+                        .map(|row| &row.command)
+                        .collect();
+                    let mut indexed: Vec<_> = index
+                        .directory_records(cwd, prefix)
+                        .map(|row| &row.command)
+                        .collect();
+                    scan.sort();
+                    indexed.sort();
+                    assert_eq!(indexed, scan, "{cwd:?} {prefix:?}");
+                }
+            }
+        };
+        for (time, command, cwd) in [
+            (1, "Écho one", Some(&a)),
+            (2, "écho one", Some(&a)), // Different records, same folded key.
+            (3, "Écho  one", Some(&a)), // Same record, new search spelling.
+            (4, "Écho one", Some(&b)),
+            (0, "Écho one", Some(&a)), // An older run cannot move it back.
+            (5, "Écho one", None),
+        ] {
+            index.ingest(
+                command,
+                time,
+                ShellKind::Zsh,
+                cwd.map(PathBuf::as_path),
+                Some(0),
+                &policy,
+            );
+            check(&index);
+        }
+        let mut event = HistoryEventV1 {
+            event_id: None,
+            timestamp_ms: 6,
+            command: "Écho one".into(),
+            cwd: Some(a.clone()),
+            shell: ShellKind::Zsh,
+            exit_code: Some(0),
+            imported: false,
+            occurrences: 3,
+            cwd_occurrences: None,
+        };
+        for destination in [Some(a.clone()), Some(a.clone()), Some(b.clone()), None] {
+            event.cwd = destination;
+            index.merge_events_absolute(std::slice::from_ref(&event), &policy);
+            check(&index);
+        }
     }
 
     #[test]

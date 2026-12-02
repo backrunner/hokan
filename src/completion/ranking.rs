@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use crate::{
     completion::{
@@ -14,34 +14,37 @@ const HISTORY_OVERLAP_BONUS: i16 = 100;
 #[derive(Debug, Eq, Hash, PartialEq)]
 enum DedupeKey {
     ResultingBuffer(String),
-    Edit(usize, usize, String),
     Display(String),
 }
 
 pub fn rank_and_dedupe(
     context: &CompletionContext,
-    candidates: Vec<Candidate>,
+    mut candidates: Vec<Candidate>,
     limit: usize,
 ) -> Vec<Candidate> {
-    let query = context.parsed.current_prefix.as_str();
+    candidates.retain(|candidate| {
+        candidate.query_id == context.query_id && has_valid_edit(context, candidate)
+    });
+    let folded_query = context.parsed.current_prefix.to_lowercase();
+    let matcher = FoldedMatcher::new(&folded_query);
+    let query = folded_query.as_str();
+    let executable_slot = crate::providers::executable_position_open(context);
+    let continuation = (!executable_slot).then(|| HistoryContinuation::new(context));
+    let current_buffer = trim_insignificant_spacing(&context.buffer.text);
     // Once the typed word is runnable, rank its semantic continuations ahead
     // of longer executable names without removing those names from the list.
     let exact_path_command = crate::providers::command_position_open(context)
         && !query.is_empty()
         && candidates.iter().any(|candidate| {
-            candidate.query_id == context.query_id
-                && has_valid_edit(context, candidate)
-                && candidate.source == crate::completion::CandidateSource::PathCommand
+            candidate.source == crate::completion::CandidateSource::PathCommand
                 && candidate.kind == CandidateKind::Command
                 && produces_current_buffer(context, candidate)
         });
     let direct_command_match = !query.is_empty()
         && candidates.iter().any(|candidate| {
-            candidate.query_id == context.query_id
-                && has_valid_edit(context, candidate)
-                && candidate.source == crate::completion::CandidateSource::PathCommand
+            candidate.source == crate::completion::CandidateSource::PathCommand
                 && candidate.kind == CandidateKind::Command
-                && candidate_match_signal(query, candidate).priority >= 3
+                && candidate_match_signal(&matcher, candidate).priority >= 3
         });
     // Token-oriented domains used to leave fuzzy siblings behind after their
     // exact row was removed as a no-op (`kill 123` -> unrelated processes
@@ -54,9 +57,7 @@ pub fn rank_and_dedupe(
         candidates
             .iter()
             .filter(|candidate| {
-                candidate.query_id == context.query_id
-                    && has_valid_edit(context, candidate)
-                    && exact_token_domain(candidate)
+                exact_token_domain(candidate)
                     && candidate
                         .edit
                         .as_ref()
@@ -68,43 +69,34 @@ pub fn rank_and_dedupe(
     };
     let mut deduped: HashMap<DedupeKey, Candidate> = HashMap::new();
     for mut candidate in candidates {
-        if candidate.query_id != context.query_id || !has_valid_edit(context, &candidate) {
-            continue;
-        }
         if direct_command_match
             && candidate.source == crate::completion::CandidateSource::PathCommand
             && candidate.kind == CandidateKind::Command
-            && candidate_match_signal(query, &candidate).priority < 3
+            && candidate_match_signal(&matcher, &candidate).priority < 3
         {
             continue;
         }
         if exact_token_sources.contains(&candidate.source)
             && exact_token_domain(&candidate)
             && !produces_current_buffer(context, &candidate)
-            && candidate_match_signal(query, &candidate).priority < 3
+            && candidate_match_signal(&matcher, &candidate).priority < 3
         {
             continue;
         }
         sanitize_display(&mut candidate);
-        if produces_current_buffer(context, &candidate) {
-            continue;
-        }
         let replacement_target = candidate
             .edit
             .as_ref()
             .map_or(candidate.display.primary.as_str(), |edit| {
                 edit.replacement.as_str()
             });
-        let replacement_match = match_signal(query, replacement_target);
-        let display_match = match_signal(query, &candidate.display.primary);
-        let continuation_match = history_continuation_match(context, &candidate);
-        let mut best_match = continuation_match
-            .unwrap_or(MatchSignal {
-                priority: 0,
-                quality: 0,
-            })
-            .max(replacement_match)
-            .max(display_match);
+        let continuation_match = continuation
+            .as_ref()
+            .and_then(|line| line.match_candidate(context, &candidate));
+        let mut best_match = candidate_match_signal(&matcher, &candidate);
+        if let Some(signal) = continuation_match {
+            best_match = best_match.max(signal);
+        }
         if matches!(candidate.action, CandidateAction::CorrectPath) {
             // A provider-validated spelling repair need not be a subsequence.
             // Keep repairs below ordinary matches, including the parent exit.
@@ -136,7 +128,11 @@ pub fn rank_and_dedupe(
         candidate.score.command_priority = if exact_path_command {
             u8::from(candidate.source != crate::completion::CandidateSource::PathCommand)
         } else {
-            command_priority(context, &candidate)
+            u8::from(
+                executable_slot
+                    && candidate.source == crate::completion::CandidateSource::PathCommand
+                    && candidate.kind == CandidateKind::Command,
+            )
         };
         candidate.score.match_quality = best_match.quality;
         if !query.is_empty() && candidate.score.match_quality == 0 {
@@ -161,13 +157,26 @@ pub fn rank_and_dedupe(
         // while help, project, and filesystem providers usually replace only
         // the active token. Deduplicate the command the edit actually produces
         // so equivalent rows merge even when their TextEdits differ.
-        let key = dedupe_key(context, &candidate);
-        match deduped.get_mut(&key) {
-            Some(existing) => {
-                merge_duplicate(existing, candidate);
+        let key = if let Some(edit) = &candidate.edit {
+            let Ok(resulting) =
+                apply_edit(&context.buffer.text, edit.range.clone(), &edit.replacement)
+            else {
+                continue;
+            };
+            if trim_insignificant_spacing(&resulting) == current_buffer {
+                continue;
             }
-            None => {
-                deduped.insert(key, candidate);
+            DedupeKey::ResultingBuffer(resulting)
+        } else {
+            if trim_insignificant_spacing(&candidate.display.primary) == current_buffer {
+                continue;
+            }
+            DedupeKey::Display(candidate.display.primary.clone())
+        };
+        match deduped.entry(key) {
+            Entry::Occupied(mut row) => merge_duplicate(row.get_mut(), candidate),
+            Entry::Vacant(row) => {
+                row.insert(candidate);
             }
         }
     }
@@ -175,7 +184,7 @@ pub fn rank_and_dedupe(
     // `deduped` is a HashMap, so only the sort keys stabilize the output order.
     // Ties fall back to deterministic content keys — never the candidate id,
     // which hashes the query id and would re-shuffle every keystroke.
-    candidates.sort_by(|left, right| {
+    let compare = |left: &Candidate, right: &Candidate| {
         let navigation_order =
             (context.mode == crate::completion::CompletionMode::HistoryNavigation).then(|| {
                 right
@@ -202,19 +211,21 @@ pub fn rank_and_dedupe(
             .then_with(|| left.source.order().cmp(&right.source.order()))
             .then_with(|| left.display.primary.cmp(&right.display.primary))
             .then_with(|| left.provenance.cmp(&right.provenance))
-    });
-    candidates.truncate(limit);
+            .then_with(|| edit_order(left).cmp(&edit_order(right)))
+    };
+    if candidates.len() > limit {
+        candidates.select_nth_unstable_by(limit, compare);
+        candidates.truncate(limit);
+    }
+    candidates.sort_unstable_by(compare);
     candidates
 }
 
-fn dedupe_key(context: &CompletionContext, candidate: &Candidate) -> DedupeKey {
-    candidate.edit.as_ref().map_or_else(
-        || DedupeKey::Display(candidate.display.primary.clone()),
-        |edit| match apply_edit(&context.buffer.text, edit.range.clone(), &edit.replacement) {
-            Ok(resulting) => DedupeKey::ResultingBuffer(resulting),
-            Err(_) => DedupeKey::Edit(edit.range.start, edit.range.end, edit.replacement.clone()),
-        },
-    )
+fn edit_order(candidate: &Candidate) -> Option<(usize, usize, &str)> {
+    candidate
+        .edit
+        .as_ref()
+        .map(|edit| (edit.range.start, edit.range.end, edit.replacement.as_str()))
 }
 
 fn merge_duplicate(existing: &mut Candidate, candidate: Candidate) {
@@ -268,14 +279,14 @@ fn merge_score_signals(
     }
 }
 
-fn candidate_match_signal(query: &str, candidate: &Candidate) -> MatchSignal {
-    let replacement = candidate
-        .edit
-        .as_ref()
-        .map_or(candidate.display.primary.as_str(), |edit| {
-            edit.replacement.as_str()
-        });
-    match_signal(query, replacement).max(match_signal(query, &candidate.display.primary))
+fn candidate_match_signal(matcher: &FoldedMatcher<'_>, candidate: &Candidate) -> MatchSignal {
+    let display = matcher.signal_for_text(&candidate.display.primary);
+    match &candidate.edit {
+        Some(edit) if edit.replacement != candidate.display.primary => {
+            display.max(matcher.signal_for_text(&edit.replacement))
+        }
+        _ => display,
+    }
 }
 
 fn exact_token_domain(candidate: &Candidate) -> bool {
@@ -290,23 +301,25 @@ fn exact_token_domain(candidate: &Candidate) -> bool {
 }
 
 fn sanitize_display(candidate: &mut Candidate) {
-    candidate.display.primary = escape_control_characters(&candidate.display.primary);
-    candidate.display.description = escape_control_characters(&candidate.display.description);
+    escape_control_characters(&mut candidate.display.primary);
+    escape_control_characters(&mut candidate.display.description);
     if let Some(annotation) = candidate.display.annotation.as_mut() {
-        *annotation = escape_control_characters(annotation);
+        escape_control_characters(annotation);
     }
 }
 
-fn escape_control_characters(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        if character.is_control() {
-            escaped.extend(character.escape_default());
-        } else {
-            escaped.push(character);
+fn escape_control_characters(value: &mut String) {
+    if value.chars().any(char::is_control) {
+        let mut escaped = String::with_capacity(value.len());
+        for character in value.chars() {
+            if character.is_control() {
+                escaped.extend(character.escape_default());
+            } else {
+                escaped.push(character);
+            }
         }
+        *value = escaped;
     }
-    escaped
 }
 
 fn ranking_key(candidate: &Candidate) -> (u8, u8, u8, i32) {
@@ -323,52 +336,54 @@ fn ranking_key(candidate: &Candidate) -> (u8, u8, u8, i32) {
 /// against the typed line prefix as well as the active token; otherwise
 /// `proj s` sees `proj skillscat` as a weak substring and lets a directory
 /// named `skillscat` incorrectly outrank it.
-fn history_continuation_match(
-    context: &CompletionContext,
-    candidate: &Candidate,
-) -> Option<MatchSignal> {
-    if candidate.source != crate::completion::CandidateSource::History
-        || crate::providers::executable_position_open(context)
-    {
-        return None;
-    }
-    let edit = candidate.edit.as_ref()?;
-    if edit.range.start != 0 || edit.range.end != context.buffer.text.len() {
-        return None;
-    }
-
-    let before_cursor = &context.buffer.text[..context.buffer.cursor];
-    let mut prefix = before_cursor.to_lowercase();
-    if context.buffer.cursor == context.buffer.text.len() {
-        let trimmed = before_cursor.trim_end();
-        prefix = trimmed.to_lowercase();
-        if trimmed.len() < before_cursor.len() {
-            prefix.push(' ');
-        }
-    }
-    if prefix.is_empty() {
-        return None;
-    }
-
-    let replacement = edit.replacement.trim().to_lowercase();
-    if !replacement.starts_with(&prefix) {
-        return None;
-    }
-    if context.buffer.cursor < context.buffer.text.len() {
-        let suffix = context.buffer.text[context.parsed.replacement.end..].to_lowercase();
-        if !replacement.ends_with(&suffix) {
-            return None;
-        }
-    }
-    Some(match_signal(&prefix, &replacement))
+struct HistoryContinuation {
+    prefix: String,
+    suffix: Option<String>,
 }
 
-fn command_priority(context: &CompletionContext, candidate: &Candidate) -> u8 {
-    u8::from(
-        crate::providers::executable_position_open(context)
-            && candidate.source == crate::completion::CandidateSource::PathCommand
-            && candidate.kind == CandidateKind::Command,
-    )
+impl HistoryContinuation {
+    fn new(context: &CompletionContext) -> Self {
+        let before_cursor = &context.buffer.text[..context.buffer.cursor];
+        let midline = context.buffer.cursor < context.buffer.text.len();
+        let prefix = if midline {
+            before_cursor.to_lowercase()
+        } else {
+            let trimmed = before_cursor.trim_end();
+            let mut prefix = trimmed.to_lowercase();
+            if trimmed.len() < before_cursor.len() {
+                prefix.push(' ');
+            }
+            prefix
+        };
+        let suffix =
+            midline.then(|| context.buffer.text[context.parsed.replacement.end..].to_lowercase());
+        Self { prefix, suffix }
+    }
+
+    fn match_candidate(
+        &self,
+        context: &CompletionContext,
+        candidate: &Candidate,
+    ) -> Option<MatchSignal> {
+        if candidate.source != crate::completion::CandidateSource::History || self.prefix.is_empty()
+        {
+            return None;
+        }
+        let edit = candidate.edit.as_ref()?;
+        if edit.range != (0..context.buffer.text.len()) {
+            return None;
+        }
+        let replacement = edit.replacement.trim().to_lowercase();
+        if !replacement.starts_with(&self.prefix)
+            || self
+                .suffix
+                .as_ref()
+                .is_some_and(|suffix| !replacement.ends_with(suffix))
+        {
+            return None;
+        }
+        Some(prefix_signal(&self.prefix, &replacement))
+    }
 }
 
 /// A candidate whose FULL resulting buffer equals what is already typed adds
@@ -376,15 +391,21 @@ fn command_priority(context: &CompletionContext, candidate: &Candidate) -> u8 {
 /// ignores ordinary edge spacing, but preserves whitespace that may belong
 /// to a quoted/escaped argument or nested shell syntax.
 fn produces_current_buffer(context: &CompletionContext, candidate: &Candidate) -> bool {
-    let resulting = match candidate.edit.as_ref() {
-        Some(edit) => match apply_edit(&context.buffer.text, edit.range.clone(), &edit.replacement)
-        {
-            Ok(text) => text,
-            Err(_) => return false,
-        },
-        None => candidate.display.primary.clone(),
+    let Some(edit) = &candidate.edit else {
+        return trim_insignificant_spacing(&candidate.display.primary)
+            == trim_insignificant_spacing(&context.buffer.text);
     };
-    trim_insignificant_spacing(&resulting) == trim_insignificant_spacing(&context.buffer.text)
+    let original = &context.buffer.text[edit.range.clone()];
+    if original == edit.replacement {
+        return true;
+    }
+    // Equal results can only differ in leading or trailing shell spacing.
+    if original.trim_matches([' ', '\t']) != edit.replacement.trim_matches([' ', '\t']) {
+        return false;
+    }
+    apply_edit(&context.buffer.text, edit.range.clone(), &edit.replacement).is_ok_and(|result| {
+        trim_insignificant_spacing(&result) == trim_insignificant_spacing(&context.buffer.text)
+    })
 }
 
 fn trim_insignificant_spacing(text: &str) -> &str {
@@ -405,10 +426,7 @@ fn has_valid_edit(context: &CompletionContext, candidate: &Candidate) -> bool {
                 | CandidateAction::CorrectPath
         );
     };
-    if edit.range.start > edit.range.end
-        || edit.range.end > context.buffer.text.len()
-        || !context.buffer.text.is_char_boundary(edit.range.start)
-        || !context.buffer.text.is_char_boundary(edit.range.end)
+    if crate::parser::validate_edit_range(&context.buffer.text, &edit.range).is_err()
         || edit.replacement.chars().any(char::is_control)
     {
         return false;
@@ -437,39 +455,16 @@ struct MatchSignal {
     quality: i16,
 }
 
-fn match_signal(query: &str, candidate: &str) -> MatchSignal {
-    if query.is_empty() {
-        return MatchSignal {
-            priority: 0,
-            quality: 500,
-        };
-    }
-    let query = query.to_lowercase();
-    let candidate = candidate.to_lowercase();
-    if candidate == query {
+fn prefix_signal(query: &str, candidate: &str) -> MatchSignal {
+    if candidate.len() == query.len() {
         MatchSignal {
             priority: 4,
             quality: 1000,
         }
-    } else if candidate.starts_with(&query) {
-        MatchSignal {
-            priority: 3,
-            quality: 900_i16.saturating_sub((candidate.len() - query.len()).min(200) as i16),
-        }
-    } else if let Some(index) = candidate.find(&query) {
-        MatchSignal {
-            priority: 2,
-            quality: 700_i16.saturating_sub(index.min(200) as i16),
-        }
-    } else if is_subsequence(&query, &candidate) {
-        MatchSignal {
-            priority: 1,
-            quality: 450,
-        }
     } else {
         MatchSignal {
-            priority: 0,
-            quality: 0,
+            priority: 3,
+            quality: 900 - (candidate.len() - query.len()).min(200) as i16,
         }
     }
 }
@@ -495,19 +490,49 @@ impl<'a> FoldedMatcher<'a> {
     }
 
     pub(crate) fn quality(&self, candidate: &str) -> i16 {
+        self.signal(candidate).quality
+    }
+
+    pub(crate) fn quality_for_text(&self, candidate: &str) -> i16 {
+        self.signal_for_text(candidate).quality
+    }
+
+    fn signal_for_text(&self, candidate: &str) -> MatchSignal {
+        if self.query.is_empty()
+            || candidate
+                .bytes()
+                .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+        {
+            self.signal(candidate)
+        } else {
+            self.signal(&candidate.to_lowercase())
+        }
+    }
+
+    fn signal(&self, candidate: &str) -> MatchSignal {
         let query = self.query;
         if query.is_empty() {
-            500
-        } else if candidate == query {
-            1000
+            MatchSignal {
+                priority: 0,
+                quality: 500,
+            }
         } else if candidate.starts_with(query) {
-            900_i16.saturating_sub((candidate.len() - query.len()).min(200) as i16)
+            prefix_signal(query, candidate)
         } else if let Some(index) = self.finder.find(candidate.as_bytes()) {
-            700_i16.saturating_sub(index.min(200) as i16)
+            MatchSignal {
+                priority: 2,
+                quality: 700 - index.min(200) as i16,
+            }
         } else if is_subsequence(query, candidate) {
-            450
+            MatchSignal {
+                priority: 1,
+                quality: 450,
+            }
         } else {
-            0
+            MatchSignal {
+                priority: 0,
+                quality: 0,
+            }
         }
     }
 }

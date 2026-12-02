@@ -31,10 +31,17 @@ impl CandidateProvider for PathCommandProvider {
     }
 
     fn complete(&self, context: &CompletionContext) -> ProviderOutput {
+        self.complete_cancellable(context, &mut || false)
+    }
+
+    fn complete_cancellable(
+        &self,
+        context: &CompletionContext,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> ProviderOutput {
         if !self.applies(context) {
             return ProviderOutput::default();
         }
-        let mut names = self.commands.names();
         let command_slot = crate::providers::command_position_open(context);
         let symbol_query = crate::providers::shell_symbol_argument_position(context);
         let resolution = crate::providers::command_resolution_kind(context);
@@ -42,6 +49,16 @@ impl CandidateProvider for PathCommandProvider {
             !command_slot || resolution != crate::parser::EffectiveCommandKind::Builtin;
         let shell_name_allowed = symbol_query
             || (command_slot && resolution != crate::parser::EffectiveCommandKind::External);
+        let query = context.parsed.current_prefix.as_str();
+        let folded_query = query.to_lowercase();
+        let path = self.commands.snapshot();
+        let mut names = if path_allowed {
+            path.prefix_names(&folded_query)
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
         if shell_name_allowed {
             names.extend(
                 crate::providers::shell_builtins_and_keywords(context.shell)
@@ -56,51 +73,36 @@ impl CandidateProvider for PathCommandProvider {
                             crate::providers::is_shell_builtin(context.shell, name)
                         }
                     })
+                    .filter(|name| name.starts_with(&folded_query))
                     .map(str::to_owned),
             );
         }
         let corepack_dispatch = context.command() == Some("corepack")
-            && self.commands.contains("corepack")
+            && path.contains("corepack")
             && resolution != crate::parser::EffectiveCommandKind::Builtin;
-        if corepack_dispatch {
+        if corepack_dispatch && !query.is_empty() {
             names.extend(
                 crate::providers::MANAGERS
                     .iter()
+                    .filter(|manager| manager.name.starts_with(&folded_query))
                     .map(|manager| manager.name.to_owned()),
             );
         }
         names.sort_unstable();
         names.dedup();
-        let query = context.parsed.current_prefix.as_str();
-        let folded_query = query.to_lowercase();
-        let allowed = |name: &str| {
-            let on_path = path_allowed && self.commands.contains(name);
-            let shell_symbol = shell_name_allowed
-                && if symbol_query {
-                    crate::providers::is_shell_builtin_or_keyword(context.shell, name)
-                } else if resolution == crate::parser::EffectiveCommandKind::Shell {
-                    crate::providers::is_shell_callable(context.shell, name)
-                } else {
-                    crate::providers::is_shell_builtin(context.shell, name)
-                };
-            let virtual_manager = corepack_dispatch
-                && crate::providers::is_package_manager(name)
-                && !query.is_empty();
-            crate::providers::path_executable_name_allowed(context, name)
-                && (on_path || shell_symbol || virtual_manager)
-        };
-        names.retain(|name| {
-            allowed(name) && (query.is_empty() || name.to_lowercase().starts_with(&folded_query))
-        });
-        names.sort_by(|left, right| {
-            crate::completion::match_quality(query, right)
-                .cmp(&crate::completion::match_quality(query, left))
-                .then_with(|| left.cmp(right))
-        });
+        names.retain(|name| crate::providers::path_executable_name_allowed(context, name));
+        // Names are already lexicographic. For prefix matches the only
+        // remaining quality difference is the (capped) folded byte length.
+        if !query.is_empty() {
+            names.sort_by_cached_key(|name| {
+                (name.to_lowercase().len() - folded_query.len()).min(200)
+            });
+        }
         let candidates = names
             .into_iter()
+            .take_while(|_| !cancelled())
             .map(|name| {
-                let on_path = path_allowed && self.commands.contains(&name);
+                let on_path = path_allowed && path.contains(&name);
                 let builtin =
                     shell_name_allowed && crate::providers::is_shell_builtin(context.shell, &name);
                 let shell_command = shell_name_allowed
@@ -120,7 +122,7 @@ impl CandidateProvider for PathCommandProvider {
                     &replacement,
                 )
                 .unwrap_or_else(|_| replacement.clone());
-                let display = if crate::providers::command_position_open(context) {
+                let display = if command_slot {
                     name.clone()
                 } else {
                     resulting.clone()

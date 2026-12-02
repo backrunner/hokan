@@ -67,23 +67,6 @@ impl HistoryProvider {
         self.allow_unknown_cwd = true;
         self
     }
-
-    fn record_matches_cwd(
-        &self,
-        context: &CompletionContext,
-        record: &crate::history::HistoryRecord,
-    ) -> bool {
-        record.last_cwd.as_deref() == Some(context.cwd.as_path()) || {
-            #[cfg(test)]
-            {
-                self.allow_unknown_cwd && record.last_cwd.is_none()
-            }
-            #[cfg(not(test))]
-            {
-                false
-            }
-        }
-    }
 }
 
 impl CandidateProvider for HistoryProvider {
@@ -100,6 +83,14 @@ impl CandidateProvider for HistoryProvider {
     }
 
     fn complete(&self, context: &CompletionContext) -> ProviderOutput {
+        self.complete_cancellable(context, &mut || false)
+    }
+
+    fn complete_cancellable(
+        &self,
+        context: &CompletionContext,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> ProviderOutput {
         // ProjectProvider owns the package-manager command/script surface.
         // Whole-line history rows would otherwise outrank the current script
         // list and reintroduce scripts from other projects. Keep history after
@@ -124,16 +115,29 @@ impl CandidateProvider for HistoryProvider {
         // Normal completion replaces the whole buffer with a history row, so
         // every non-empty input must be a literal line prefix. Broad fuzzy
         // recall belongs only to explicit history search (Ctrl-R).
+        let navigation = context.mode == CompletionMode::HistoryNavigation;
+        let prefix = match context.mode {
+            CompletionMode::HistoryOnly => String::new(),
+            CompletionMode::Normal if !midline => continuation_prefix(search_text),
+            _ => search_text.trim_start().to_lowercase(),
+        };
+        // Shells can report a logical $PWD while recorded cwds are canonical.
+        let cwd =
+            std::fs::canonicalize(&*context.cwd).unwrap_or_else(|_| context.cwd.as_ref().clone());
+        let records = index.directory_records(&cwd, &prefix);
+        #[cfg(test)]
+        let records = records.chain(
+            self.allow_unknown_cwd
+                .then(|| index.unknown_directory_records())
+                .into_iter()
+                .flatten()
+                .filter(|record| record.search_key.starts_with(&prefix)),
+        );
+        let mut records = records.peekable();
+        if records.peek().is_none() {
+            return ProviderOutput::default();
+        }
         let later_segment = context.parsed.active_segment.start > 0;
-        let anchor = (context.mode == CompletionMode::Normal).then(|| {
-            if midline {
-                context.buffer.text[..context.buffer.cursor]
-                    .trim_start()
-                    .to_lowercase()
-            } else {
-                continuation_prefix(&context.buffer.text)
-            }
-        });
         let suffix = (context.mode == CompletionMode::Normal && midline)
             .then(|| context.buffer.text[context.parsed.replacement.end..].to_lowercase());
         // Alias/function discovery fingerprints rc files. Load it once for
@@ -151,62 +155,33 @@ impl CandidateProvider for HistoryProvider {
         // Apply every eligibility constraint before an explicit candidate
         // limit, so high-frecency typo or unrelated rows cannot hide valid
         // continuations.
-        let navigation = context.mode == CompletionMode::HistoryNavigation;
-        let matches = if navigation {
-            index.search_recent_filtered(
-                search_text,
-                &context.cwd,
-                now_ms,
-                self.candidate_limit,
-                |record| {
-                    let command = record.command.trim().to_lowercase();
-                    // Shell-style Up/Down recall must be scoped to commands that
-                    // actually ran in the current directory. Imported shell
-                    // history without a cwd is intentionally excluded here.
-                    self.record_matches_cwd(context, record)
-                        && command.starts_with(search_text.trim_start().to_lowercase().as_str())
-                        && command_prefix.as_ref().is_none_or(|prefix| {
-                            crate::safety::effective_command_word_for_shell(
-                                &record.command,
-                                context.shell,
-                            )
-                            .is_some_and(|command| command.to_lowercase().starts_with(prefix))
-                        })
-                        && self.plausible_record_with_aliases(context, record, &aliases)
-                },
-            )
-        } else {
-            index.search_filtered(
-                search_text,
-                &context.cwd,
-                now_ms,
-                self.candidate_limit,
-                |record| {
-                    // History recommendations must be grounded in executions
-                    // recorded for the current directory; unknown/imported cwd
-                    // records cannot be safely attributed here.
-                    self.record_matches_cwd(context, record)
-                        && anchor.as_ref().is_none_or(|anchor| {
-                            let command = record.command.trim().to_lowercase();
-                            command.starts_with(anchor.as_str())
-                                && suffix.as_ref().is_none_or(|suffix| {
-                                    command.len() >= anchor.len() + suffix.len()
-                                        && command.ends_with(suffix.as_str())
-                                })
-                        })
-                        && command_prefix.as_ref().is_none_or(|prefix| {
-                            crate::safety::effective_command_word_for_shell(
-                                &record.command,
-                                context.shell,
-                            )
-                            .is_some_and(|command| command.to_lowercase().starts_with(prefix))
-                        })
-                        && self.plausible_record_with_aliases(context, record, &aliases)
-                },
-            )
-        };
+        let matches = HistoryIndex::rank_records(
+            records.take_while(|_| !cancelled()),
+            search_text,
+            &cwd,
+            now_ms,
+            self.candidate_limit,
+            navigation,
+            |record| {
+                suffix.as_ref().is_none_or(|suffix| {
+                    record.search_key.len() >= prefix.len() + suffix.len()
+                        && record.search_key.ends_with(suffix)
+                }) && command_prefix.as_ref().is_none_or(|prefix| {
+                    crate::safety::effective_command_word_for_shell(&record.command, context.shell)
+                        .is_some_and(|command| command.to_lowercase().starts_with(prefix))
+                }) && self.plausible_record_with_aliases(context, record, &aliases)
+            },
+        );
+        if cancelled() {
+            return ProviderOutput::default();
+        }
+        let transition = context
+            .previous_command
+            .as_deref()
+            .map(|previous| index.transition_scorer(previous));
         let candidates = matches
             .into_iter()
+            .take_while(|_| !cancelled())
             .map(|matched| {
                 let shell = matched.record.shell.to_string();
                 let mut candidate = Candidate::new(
@@ -230,13 +205,12 @@ impl CandidateProvider for HistoryProvider {
                 );
                 candidate.score.frecency = matched.frecency;
                 candidate.score.cwd_affinity = matched.cwd_affinity;
-                candidate.score.failed_penalty = matched.failed_penalty;
+                candidate.score.failed_penalty = matched.record.failed_penalty();
                 if navigation {
                     candidate.score.history_timestamp = matched.record.last_used_ms;
                 }
-                if let Some(previous) = context.previous_command.as_deref() {
-                    candidate.score.transition =
-                        index.transition_score(previous, &matched.record.command);
+                if let Some(score) = &transition {
+                    candidate.score.transition = score(&matched.record.command);
                 }
                 candidate
             })
@@ -324,11 +298,7 @@ impl HistoryProvider {
             return None;
         }
         let folded_prefix = prefix.to_lowercase();
-        let path = self
-            .commands
-            .names()
-            .iter()
-            .any(|command| command.to_lowercase().starts_with(&folded_prefix));
+        let path = self.commands.has_folded_prefix(&folded_prefix);
         let builtin = super::shell_builtin_has_prefix(context.shell, &folded_prefix);
         let symbol = super::shell_symbol_has_prefix(context.shell, &folded_prefix);
         let known = match crate::providers::command_resolution_kind(context) {

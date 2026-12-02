@@ -61,6 +61,16 @@ pub trait CandidateProvider: Send + Sync {
     }
     fn applies(&self, context: &CompletionContext) -> bool;
     fn complete(&self, context: &CompletionContext) -> ProviderOutput;
+
+    /// Long scans can yield the worker as soon as a newer edit supersedes
+    /// this query. The engine discards any output from a cancelled query.
+    fn complete_cancellable(
+        &self,
+        context: &CompletionContext,
+        _cancelled: &mut dyn FnMut() -> bool,
+    ) -> ProviderOutput {
+        self.complete(context)
+    }
 }
 
 #[derive(Default)]
@@ -182,11 +192,13 @@ impl CompletionEngine {
                 return;
             }
             let provider_started = now();
-            let mut output = catch_unwind(AssertUnwindSafe(|| provider.complete(context)))
-                .unwrap_or_else(|_| ProviderOutput {
-                    candidates: Vec::new(),
-                    diagnostics: vec![provider_panic(provider.id())],
-                });
+            let mut output = catch_unwind(AssertUnwindSafe(|| {
+                provider.complete_cancellable(context, &mut cancelled)
+            }))
+            .unwrap_or_else(|_| ProviderOutput {
+                candidates: Vec::new(),
+                diagnostics: vec![provider_panic(provider.id())],
+            });
             let duration = now().saturating_duration_since(provider_started);
             provider_elapsed += duration;
             let was_cancelled = cancelled();
