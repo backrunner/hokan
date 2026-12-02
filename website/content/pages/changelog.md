@@ -1,7 +1,25 @@
 ---
 title: Changelog
-description: Release notes for Hokan 0.1.0, including input isolation, explicit path completion, terminal recovery, and stable updates.
+description: Hokan release notes covering completion speed and accuracy, shell integration, and updates.
 ---
+
+## v0.1.1
+
+File, executable, and history suggestions appear sooner while typing. In a
+native macOS zsh benchmark with 2,000 files, the 95th-percentile time from
+input to a matching suggestion fell from 32.4 ms to 17.4 ms.
+
+- History and executable lookups use prefix indexes. Candidate limits apply
+  after ranking so a relevant history entry can reach the top of the list.
+- Long command signatures with wrapped help text appear in suggestions. Cargo
+  uses its installed command list to filter entries from older manuals.
+- Concurrent shell sessions preserve history during pruning and compaction.
+  A session can still open when its history directory is inaccessible.
+- Concurrent setup and credential changes preserve each other's updates.
+  The installer also checks destination paths before downloading.
+
+Existing installations can update with `hokan upgrade --channel stable --yes`.
+Restart Hokan to use the new binary. [Release downloads](https://github.com/backrunner/hokan/releases/tag/v0.1.1)
 
 ## v0.1.0
 

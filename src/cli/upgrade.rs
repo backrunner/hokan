@@ -608,6 +608,7 @@ mod tests {
         let (base, join) = serve_full_upgrade("9.9.9", 1);
         let paths = test_paths(root.path());
         let upgrade_paths = make_upgrade_paths(root.path(), &base);
+        let original = fs::read(&upgrade_paths.current_exe).expect("original binary");
         let bin = root.path().join("bin");
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o555)).expect("read-only bin");
 
@@ -623,8 +624,7 @@ mod tests {
 
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("restore bin");
         // 未做任何替换、未留备份。
-        let exe = fs::read_to_string(&upgrade_paths.current_exe).expect("exe");
-        assert!(exe.contains("0.1.0"), "{exe}");
+        assert_eq!(fs::read(&upgrade_paths.current_exe).expect("exe"), original);
         assert!(!root.path().join("bin/hokan.bak").exists());
     }
 
