@@ -9,12 +9,13 @@ use crate::history::{HistoryEventV1, HistoryIndex, HistoryPolicy, HistoryStore};
 
 const HISTORY_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 const HISTORY_COMPACTION_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PENDING_HISTORY_EVENTS: usize = 512;
 
 pub(super) fn record_history(
     command: String,
     exit_code: Option<i32>,
     state: &mut RuntimeState,
-    store: &HistoryStore,
+    store: Option<&HistoryStore>,
     history: &Arc<RwLock<HistoryIndex>>,
     policy: &HistoryPolicy,
 ) -> crate::Result<()> {
@@ -32,7 +33,7 @@ pub(super) fn record_history(
         event_id: Some(state.next_history_event_id()?),
         timestamp_ms,
         command: command.clone(),
-        cwd: Some(state.cwd.clone()),
+        cwd: state.cwd.to_str().map(|_| state.cwd.clone()),
         shell: state.shell,
         exit_code,
         imported: false,
@@ -53,43 +54,65 @@ pub(super) fn record_history(
             policy,
         );
     }
+    let Some(store) = store else {
+        return Ok(());
+    };
+    if let Err(error) = HistoryStore::validate_event(&event) {
+        state.status = Some(format!("HK-HIS-WRITE: {error}"));
+        return Ok(());
+    }
+    if state.pending_history.len() == MAX_PENDING_HISTORY_EVENTS
+        && let Some(dropped) = state.pending_history.pop_front()
+        && let Some(id) = dropped.event_id
+    {
+        state.local_history_ids.remove(&id);
+        state.status = Some("HK-HIS-WRITE: history retry queue is full".into());
+    }
     if let Some(event_id) = &event.event_id {
         state.local_history_ids.insert(event_id.clone());
     }
     state.pending_history.push_back(event);
     flush_pending_history(state, store)?;
-    sync_history(state, store, history, policy)
+    sync_history(state, Some(store), history, policy)
 }
 
 pub(super) fn sync_history(
     state: &mut RuntimeState,
-    store: &HistoryStore,
+    store: Option<&HistoryStore>,
     history: &Arc<RwLock<HistoryIndex>>,
     policy: &HistoryPolicy,
 ) -> crate::Result<()> {
-    flush_pending_history(state, store)?;
-    let Some(mut delta) = store.try_read_since(state.history_cursor)? else {
-        state.history_retry_at = Instant::now() + HISTORY_RETRY_INTERVAL;
+    let Some(store) = store else {
         return Ok(());
     };
-    if delta.snapshot_corrupt || delta.corrupt_offset.is_some() {
-        store.quarantine_corrupt()?;
-        let (report, cursor) = store.read_with_cursor()?;
-        delta.events = report.events;
-        delta.cursor = cursor;
-        delta.reset = true;
-        delta.torn_tail = report.torn_tail;
-    }
-    if delta.torn_tail {
-        store.repair_torn_tail()?;
-    }
+    flush_pending_history(state, store)?;
+    let delta = match store.try_read_since_repairing(state.history_cursor) {
+        Ok(Some(delta)) => {
+            state.history_sync_at = None;
+            delta
+        }
+        Ok(None) => {
+            state.history_sync_at = Some(Instant::now() + HISTORY_RETRY_INTERVAL);
+            return Ok(());
+        }
+        Err(error) => {
+            state.history_sync_at = None;
+            state.status = Some(format!("HK-HIS-READ {}: {error}", store.path().display()));
+            return Ok(());
+        }
+    };
     let mut index = history
         .write()
         .map_err(|_| crate::Error::History("history index was poisoned".into()))?;
     if delta.reset {
+        *index = state.native_history.clone();
         index.merge_events_absolute(&delta.events, policy);
-        if state.pending_history.is_empty() {
-            state.local_history_ids.clear();
+        state.local_history_ids.clear();
+        for event in &state.pending_history {
+            index.ingest_event(event, policy);
+            if let Some(id) = &event.event_id {
+                state.local_history_ids.insert(id.clone());
+            }
         }
     } else {
         for event in &delta.events {
@@ -114,13 +137,13 @@ pub(super) fn flush_pending_history(
     if state.pending_history.is_empty() || Instant::now() < state.history_retry_at {
         return Ok(());
     }
-    maybe_start_history_compaction(state, store)?;
+    maybe_start_history_compaction(state, store);
     let batch: Vec<_> = state.pending_history.iter().cloned().collect();
     match store.try_append_many(&batch) {
         Ok(true) => {
             state.pending_history.clear();
             state.history_retry_at = Instant::now();
-            maybe_start_history_compaction(state, store)?;
+            maybe_start_history_compaction(state, store);
         }
         Ok(false) => {
             state.history_retry_at = Instant::now() + HISTORY_RETRY_INTERVAL;
@@ -133,14 +156,11 @@ pub(super) fn flush_pending_history(
     Ok(())
 }
 
-fn maybe_start_history_compaction(
-    state: &mut RuntimeState,
-    store: &HistoryStore,
-) -> crate::Result<()> {
+fn maybe_start_history_compaction(state: &mut RuntimeState, store: &HistoryStore) {
     if !store.needs_compaction(HISTORY_COMPACTION_THRESHOLD_BYTES)
         || state.history_compaction.swap(true, Ordering::AcqRel)
     {
-        return Ok(());
+        return;
     }
     let store = store.clone();
     let active = Arc::clone(&state.history_compaction);
@@ -152,9 +172,8 @@ fn maybe_start_history_compaction(
         })
     {
         state.history_compaction.store(false, Ordering::Release);
-        return Err(error.into());
+        state.status = Some(format!("HK-HIS-COMPACT: {error}"));
     }
-    Ok(())
 }
 
 pub(super) fn flush_history_before_exit(state: &mut RuntimeState, store: &HistoryStore) {

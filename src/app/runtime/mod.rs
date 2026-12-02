@@ -70,17 +70,18 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
     }
 
     let paths = ConfigPaths::discover()?;
-    let mut config = Arc::new(Config::load(&paths.config_file)?);
-    let mut auto_update = auto_update::AutoUpdateScheduler::new();
-    auto_update.tick(&config.update, Instant::now());
-    let watched_credential =
-        crate::config::resolve_credential_path(&config.ai, &paths.credentials_file)
-            .unwrap_or_else(|| paths.credentials_file.clone());
     let mut config_watcher = ConfigWatcher::new(
         paths.config_file.clone(),
-        watched_credential,
+        paths.credentials_file.clone(),
         Instant::now(),
     );
+    let mut config = Arc::new(Config::load(&paths.config_file)?);
+    config_watcher.watch_credential_path(
+        crate::config::resolve_credential_path(&config.ai, &paths.credentials_file)
+            .unwrap_or_else(|| paths.credentials_file.clone()),
+    );
+    let mut auto_update = auto_update::AutoUpdateScheduler::new();
+    auto_update.tick(&config.update, Instant::now());
     let shell = options
         .shell
         .or(config.core.shell)
@@ -88,7 +89,12 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
     let login = options.login || config.core.login_shell;
     let terminal_size = current_terminal_size()?;
     let overlay_height = u16::try_from(config.ui.max_rows).unwrap_or(u16::MAX).max(1);
-    let debug_log = DebugLog::from_config(&paths.state_directory, &config.logging)?;
+    let logging = DebugLog::from_config(&paths.state_directory, &config.logging);
+    let logging_warning = logging
+        .as_ref()
+        .err()
+        .map(|error| format!("HK-LOG-OPEN: {error}"));
+    let debug_log = logging.ok().flatten();
     // Support diagnostics shortcut: `HOKAN_DEBUG_LOG=1` forces the bounded
     // JSONL debug log on without editing the config file.
     let debug_log = debug_log.or_else(|| {
@@ -110,9 +116,21 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
         log.session_started(shell, terminal_size);
     }
 
+    let engine::LoadedHistory {
+        store: history_store,
+        index: history_index,
+        policy: history_policy,
+        cursor: history_cursor,
+        native: native_history,
+        warning: history_warning,
+    } = load_history(&paths, &config, shell)?;
+    if let Some(warning) = history_warning.as_ref().or(logging_warning.as_ref()) {
+        eprintln!("hokan: {warning}");
+    }
+    let initial_cwd = std::env::current_dir()?;
     let shell_session = ShellSession::new(shell)?;
     let command = shell_session.command_builder(login)?;
-    let (control_sender, control_receiver) = unbounded();
+    let (control_sender, mut control_receiver) = unbounded();
     let control_reader = shell_session.start_control_reader(control_sender)?;
     let mut pty = PtyChild::spawn(command, terminal_size)?;
 
@@ -143,7 +161,7 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
 
     let pty_descriptor = pty.enable_nonblocking_reads()?;
     let pty_reader = pty.take_reader()?;
-    let (pty_sender, pty_receiver) = unbounded();
+    let (pty_sender, mut pty_receiver) = unbounded();
     let pty_pump = PtyReadPump::start(
         pty_reader,
         pty_descriptor,
@@ -152,10 +170,8 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
     )?;
     let (signal_sender, signal_receiver) = unbounded();
     let signal_bridge = SignalBridge::start(signal_sender)?;
-    let input_receiver = spawn_input_reader()?;
+    let mut input_receiver = spawn_input_reader()?;
 
-    let (history_store, history_index, history_policy, history_cursor) =
-        load_history(&paths, &config, shell)?;
     let (engine, specs, commands, help) =
         build_engine(&paths, &config, Arc::clone(&history_index), None);
     let worker = ProviderWorker::start(engine, debug_log.clone())?;
@@ -163,7 +179,7 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
     let mut state = RuntimeState::new(
         shell,
         terminal_size,
-        std::env::current_dir()?,
+        initial_cwd,
         shell.exact_buffer_sync(),
         history_cursor,
         overlay_height,
@@ -174,6 +190,7 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
         specs,
         help,
     );
+    state.native_history = native_history;
     let mut decoder = InputDecoder::default();
     let mut reply_router = TerminalReplyRouter::default();
     let tmux_cursor_probe = TmuxCursorProbe::start_from_env();
@@ -216,6 +233,10 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
                         &config,
                         &ai_sender,
                     )?;
+                } else {
+                    input_receiver = never();
+                    terminating = true;
+                    let _ = pty.signal_foreground(nix::sys::signal::Signal::SIGHUP);
                 }
             }
             recv(control_receiver) -> message => {
@@ -225,10 +246,12 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
                         &mut state,
                         output.handle(),
                         &worker,
-                        &history_store,
+                        history_store.as_ref(),
                         &history_index,
                         &history_policy,
                     )?;
+                } else {
+                    control_receiver = never();
                 }
             }
             recv(pty_receiver) -> message => {
@@ -238,6 +261,9 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
                             .get_or_insert_with(|| Instant::now() + CHILD_REAP_GRACE);
                     }
                     handle_pty_event(message, &mut state, output.handle())?;
+                } else {
+                    pty_receiver = never();
+                    reap_deadline.get_or_insert_with(|| Instant::now() + CHILD_REAP_GRACE);
                 }
             }
             recv(signal_receiver) -> message => {
@@ -355,7 +381,16 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
         )?;
         state.refresh_help_results(&worker)?;
         flush_scheduled_frame(&mut state, output.handle())?;
-        flush_pending_history(&mut state, &history_store)?;
+        if let Some(store) = &history_store {
+            if state
+                .history_sync_at
+                .is_some_and(|deadline| now >= deadline)
+            {
+                sync_history(&mut state, Some(store), &history_index, &history_policy)?;
+            } else {
+                flush_pending_history(&mut state, store)?;
+            }
+        }
         handle_config_reload(
             &mut config_watcher,
             now,
@@ -398,7 +433,9 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
         }
     }
 
-    flush_history_before_exit(&mut state, &history_store);
+    if let Some(store) = &history_store {
+        flush_history_before_exit(&mut state, store);
+    }
     pty.close_writer();
     state.cancel_ai();
     // Settle in-flight terminal replies while the guard still owns raw mode,

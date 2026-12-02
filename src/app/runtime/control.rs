@@ -25,7 +25,7 @@ pub(super) fn handle_control_message(
     state: &mut RuntimeState,
     output: &OutputHandle,
     worker: &ProviderWorker,
-    store: &HistoryStore,
+    store: Option<&HistoryStore>,
     history: &Arc<RwLock<HistoryIndex>>,
     policy: &HistoryPolicy,
 ) -> crate::Result<()> {
@@ -114,9 +114,9 @@ pub(super) fn handle_control_message(
             command,
         }) => {
             state.cancel_ai();
-            state.cwd = cwd;
             state.pending_command = None;
             record_history(command, Some(exit_code), state, store, history, policy)?;
+            state.cwd = cwd;
         }
         ControlMessage::Diagnostic(diagnostic) => {
             if let Some(log) = &state.debug_log {

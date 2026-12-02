@@ -49,6 +49,7 @@ fn rejects_symlinked_state_and_history_files() {
     let linked_state = directory.path().join("linked-state");
     symlink(&actual_state, &linked_state).expect("state symlink");
     assert!(HistoryStore::open(&linked_state).is_err());
+    assert!(HistoryStore::open(&linked_state.join(".")).is_err());
 
     let store = HistoryStore::open(&actual_state).expect("store");
     let target = directory.path().join("target");
@@ -113,6 +114,53 @@ fn repairs_only_a_torn_tail() {
 }
 
 #[test]
+fn append_repairs_a_torn_tail_left_by_a_different_writer() {
+    let directory = tempfile::tempdir().expect("directory");
+    let store = HistoryStore::open(directory.path()).expect("store");
+    store.append(&event("one")).expect("append one");
+    let mut writer = OpenOptions::new()
+        .append(true)
+        .open(store.path())
+        .expect("writer");
+    writer.write_all(b"HKE1\x01").expect("interrupted frame");
+    assert!(store.try_append_many(&[event("two")]).expect("append two"));
+    let report = store.read().expect("history");
+    assert!(!report.torn_tail);
+    assert_eq!(report.corrupt_offset, None);
+    let commands: Vec<_> = report
+        .events
+        .iter()
+        .map(|event| event.command.as_str())
+        .collect();
+    assert_eq!(commands, ["one", "two"]);
+}
+
+#[test]
+fn clearing_a_compacted_store_preserves_its_backup_and_accepts_identical_events() {
+    let directory = tempfile::tempdir().expect("directory");
+    let store = HistoryStore::open(directory.path()).expect("store");
+    let repeated = event("repeat");
+    store.append(&event("older")).expect("append older");
+    store.compact().expect("compact");
+    store.append(&repeated).expect("append");
+    let (_, cursor) = store.read_with_cursor().expect("old cursor");
+    let backups = store.clear_with_backups().expect("clear");
+    assert_eq!(backups.len(), 2);
+    assert!(store.clear_with_backups().expect("clear again").is_empty());
+    assert!(store.read().expect("clear read").events.is_empty());
+    assert!(
+        backups
+            .iter()
+            .all(|path| fs::metadata(path).expect("backup").len() > 0)
+    );
+    store.append(&repeated).expect("reappend identical event");
+    let delta = store.read_since(cursor).expect("delta");
+    assert!(delta.reset);
+    assert_eq!(delta.events.len(), 1);
+    assert_eq!(delta.events[0].command, "repeat");
+}
+
+#[test]
 fn rejects_appends_before_the_event_log_exceeds_its_read_limit() {
     let directory = tempfile::tempdir().expect("directory");
     let store = HistoryStore::open(directory.path()).expect("store");
@@ -138,7 +186,7 @@ fn rejects_appends_before_the_event_log_exceeds_its_read_limit() {
 }
 
 #[test]
-fn compaction_aggregates_and_survives_the_rename_truncate_crash_window() {
+fn compaction_aggregates_and_survives_interrupted_log_replacement() {
     let directory = tempfile::tempdir().expect("directory");
     let store = HistoryStore::open(directory.path()).expect("store");
     store
@@ -151,7 +199,18 @@ fn compaction_aggregates_and_survives_the_rename_truncate_crash_window() {
     assert_eq!(report.logical_events, 3);
     assert_eq!(store.stats().expect("stats").events, 3);
 
-    fs::write(store.path(), old_tail).expect("restore pre-truncate crash state");
+    let aggregated = store.read().expect("read compacted history").events;
+    fs::write(store.path(), &old_tail).expect("restore events before publishing new snapshot");
+    let (_, consumed_log) =
+        read::read_optional_with_identity(store.path(), MAX_EVENT_LOG_BYTES).expect("log identity");
+    store
+        .write_snapshot_atomic(&SnapshotV1 {
+            consumed_event_bytes: old_tail.len() as u64,
+            consumed_event_crc32: crc32fast::hash(&old_tail),
+            consumed_log,
+            events: aggregated,
+        })
+        .expect("publish snapshot without replacing the events file");
     let read = store.read().expect("read crash state");
     assert_eq!(read.events.len(), 2);
     assert_eq!(

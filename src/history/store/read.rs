@@ -19,21 +19,16 @@ impl HistoryStore {
     pub fn read_with_cursor(&self) -> crate::Result<(HistoryReadReport, HistoryCursor)> {
         let lock = self.open_lock()?;
         lock.lock_shared()?;
-        let result = (|| -> crate::Result<(HistoryReadReport, HistoryCursor)> {
-            let report = self.read_locked()?;
-            let cursor = HistoryCursor {
-                snapshot_crc32: crc32fast::hash(&read_optional(
-                    &self.snapshot_path,
-                    MAX_SNAPSHOT_FILE_BYTES,
-                )?),
-                event_offset: report.valid_event_bytes,
-            };
-            Ok((report, cursor))
-        })();
-        let unlock = FileExt::unlock(&lock);
-        let value = result?;
-        unlock?;
-        Ok(value)
+        let snapshot = read_optional(&self.snapshot_path, MAX_SNAPSHOT_FILE_BYTES)?;
+        let (events, log) = read_optional_with_identity(&self.path, MAX_EVENT_LOG_BYTES)?;
+        let report = read_report(&snapshot, &events, log);
+        let cursor = cursor_for(
+            crc32fast::hash(&snapshot),
+            &events,
+            log,
+            report.valid_event_bytes,
+        );
+        Ok((report, cursor))
     }
 
     pub fn read_since(&self, cursor: HistoryCursor) -> crate::Result<HistoryDelta> {
@@ -60,53 +55,24 @@ impl HistoryStore {
 
     pub(super) fn read_locked(&self) -> crate::Result<HistoryReadReport> {
         let snapshot_bytes = read_optional(&self.snapshot_path, MAX_SNAPSHOT_FILE_BYTES)?;
-        let (snapshot, snapshot_corrupt) = if snapshot_bytes.is_empty() {
-            (None, false)
-        } else {
-            match decode_snapshot(&snapshot_bytes) {
-                Ok(snapshot) => (Some(snapshot), false),
-                Err(()) => (None, true),
-            }
-        };
-        let event_bytes = read_optional(&self.path, MAX_EVENT_LOG_BYTES)?;
-        let tail_start = snapshot
-            .as_ref()
-            .filter(|snapshot| {
-                let consumed = usize::try_from(snapshot.consumed_event_bytes).ok();
-                consumed.is_some_and(|consumed| {
-                    consumed <= event_bytes.len()
-                        && crc32fast::hash(&event_bytes[..consumed])
-                            == snapshot.consumed_event_crc32
-                })
-            })
-            .and_then(|snapshot| usize::try_from(snapshot.consumed_event_bytes).ok())
-            .unwrap_or(0);
-        let parsed = parse_event_bytes(&event_bytes[tail_start..], tail_start as u64);
-        let mut events = snapshot.map_or_else(Vec::new, |snapshot| snapshot.events);
-        events.extend(parsed.events);
-        Ok(HistoryReadReport {
-            events,
-            torn_tail: parsed.torn_tail,
-            corrupt_offset: parsed.corrupt_offset,
-            snapshot_corrupt,
-            valid_event_bytes: tail_start as u64 + parsed.valid_bytes,
-        })
+        let (event_bytes, log) = read_optional_with_identity(&self.path, MAX_EVENT_LOG_BYTES)?;
+        Ok(read_report(&snapshot_bytes, &event_bytes, log))
     }
 
     pub(super) fn read_since_locked(&self, cursor: HistoryCursor) -> crate::Result<HistoryDelta> {
         let snapshot_bytes = read_optional(&self.snapshot_path, MAX_SNAPSHOT_FILE_BYTES)?;
-        let event_bytes = read_optional(&self.path, MAX_EVENT_LOG_BYTES)?;
+        let (event_bytes, log) = read_optional_with_identity(&self.path, MAX_EVENT_LOG_BYTES)?;
         let snapshot_crc32 = crc32fast::hash(&snapshot_bytes);
-        let start = usize::try_from(cursor.event_offset).ok();
+        let start = usize::try_from(cursor.event_offset).unwrap_or(usize::MAX);
         if snapshot_crc32 != cursor.snapshot_crc32
-            || start.is_none_or(|start| start > event_bytes.len())
+            || (start > 0 && cursor.event_log != log)
+            || event_bytes
+                .get(..start)
+                .is_none_or(|prefix| crc32fast::hash(prefix) != cursor.event_crc32)
         {
-            let report = self.read_locked()?;
+            let report = read_report(&snapshot_bytes, &event_bytes, log);
             return Ok(HistoryDelta {
-                cursor: HistoryCursor {
-                    snapshot_crc32,
-                    event_offset: report.valid_event_bytes,
-                },
+                cursor: cursor_for(snapshot_crc32, &event_bytes, log, report.valid_event_bytes),
                 events: report.events,
                 reset: true,
                 torn_tail: report.torn_tail,
@@ -114,19 +80,74 @@ impl HistoryStore {
                 snapshot_corrupt: report.snapshot_corrupt,
             });
         }
-        let start = start.expect("cursor offset was checked above");
         let parsed = parse_event_bytes(&event_bytes[start..], start as u64);
         Ok(HistoryDelta {
-            cursor: HistoryCursor {
+            cursor: cursor_for(
                 snapshot_crc32,
-                event_offset: start as u64 + parsed.valid_bytes,
-            },
+                &event_bytes,
+                log,
+                start as u64 + parsed.valid_bytes,
+            ),
             events: parsed.events,
             reset: false,
             torn_tail: parsed.torn_tail,
             corrupt_offset: parsed.corrupt_offset,
             snapshot_corrupt: false,
         })
+    }
+}
+
+fn cursor_for(
+    snapshot_crc32: u32,
+    events: &[u8],
+    event_log: Option<LogIdentity>,
+    offset: u64,
+) -> HistoryCursor {
+    HistoryCursor {
+        snapshot_crc32,
+        event_offset: offset,
+        event_crc32: crc32fast::hash(&events[..offset as usize]),
+        event_log,
+    }
+}
+
+fn read_report(
+    snapshot_bytes: &[u8],
+    event_bytes: &[u8],
+    log: Option<LogIdentity>,
+) -> HistoryReadReport {
+    let (snapshot, snapshot_corrupt) = if snapshot_bytes.is_empty() {
+        (None, false)
+    } else {
+        match decode_snapshot(snapshot_bytes) {
+            Ok(snapshot) => (Some(snapshot), false),
+            Err(()) => (None, true),
+        }
+    };
+    let tail_start = snapshot
+        .as_ref()
+        .filter(|snapshot| {
+            let consumed = usize::try_from(snapshot.consumed_event_bytes).ok();
+            snapshot
+                .consumed_log
+                .is_none_or(|consumed_log| Some(consumed_log) == log)
+                && consumed.is_some_and(|consumed| {
+                    consumed <= event_bytes.len()
+                        && crc32fast::hash(&event_bytes[..consumed])
+                            == snapshot.consumed_event_crc32
+                })
+        })
+        .and_then(|snapshot| usize::try_from(snapshot.consumed_event_bytes).ok())
+        .unwrap_or(0);
+    let parsed = parse_event_bytes(&event_bytes[tail_start..], tail_start as u64);
+    let mut events = snapshot.map_or_else(Vec::new, |snapshot| snapshot.events);
+    events.extend(parsed.events);
+    HistoryReadReport {
+        events,
+        torn_tail: parsed.torn_tail,
+        corrupt_offset: parsed.corrupt_offset,
+        snapshot_corrupt,
+        valid_event_bytes: tail_start as u64 + parsed.valid_bytes,
     }
 }
 
@@ -202,15 +223,23 @@ fn decode_snapshot(bytes: &[u8]) -> Result<SnapshotV1, ()> {
 }
 
 pub(super) fn read_optional(path: &Path, max_bytes: usize) -> crate::Result<Vec<u8>> {
+    read_optional_with_identity(path, max_bytes).map(|(bytes, _)| bytes)
+}
+
+pub(super) fn read_optional_with_identity(
+    path: &Path,
+    max_bytes: usize,
+) -> crate::Result<(Vec<u8>, Option<LogIdentity>)> {
     let mut bytes = Vec::new();
     let mut options = OpenOptions::new();
     options
         .read(true)
         .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits());
-    match options.open(path) {
+    let log = match options.open(path) {
         Ok(mut file) => {
             ensure_private_file(&file, path)?;
-            if file.metadata()?.len() > max_bytes as u64 {
+            let metadata = file.metadata()?;
+            if metadata.len() > max_bytes as u64 {
                 return Err(crate::Error::History(format!(
                     "{} exceeds the history file limit",
                     path.display()
@@ -225,9 +254,13 @@ pub(super) fn read_optional(path: &Path, max_bytes: usize) -> crate::Result<Vec<
                     path.display()
                 )));
             }
+            Some(LogIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            })
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
-    }
-    Ok(bytes)
+    };
+    Ok((bytes, log))
 }

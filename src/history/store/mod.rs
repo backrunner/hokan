@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use fs2::FileExt;
 use nix::fcntl::OFlag;
 use serde::{Deserialize, Serialize};
 
@@ -78,6 +79,8 @@ pub struct HistoryCompactionReport {
 pub struct HistoryCursor {
     snapshot_crc32: u32,
     event_offset: u64,
+    event_crc32: u32,
+    event_log: Option<LogIdentity>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -102,7 +105,15 @@ pub struct HistoryStore {
 pub(super) struct SnapshotV1 {
     pub(super) consumed_event_bytes: u64,
     pub(super) consumed_event_crc32: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) consumed_log: Option<LogIdentity>,
     pub(super) events: Vec<HistoryEventV1>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct LogIdentity {
+    device: u64,
+    inode: u64,
 }
 
 #[derive(Debug, Default)]
@@ -115,27 +126,12 @@ pub(super) struct ParsedEvents {
 
 impl HistoryStore {
     pub fn open(state_directory: &Path) -> crate::Result<Self> {
-        fs::create_dir_all(state_directory).map_err(|error| {
+        crate::local_file::private_directory(state_directory).map_err(|error| {
             crate::Error::History(format!(
-                "cannot create state directory {}: {error}",
+                "cannot open state directory {}: {error}",
                 state_directory.display()
             ))
         })?;
-        let metadata = fs::symlink_metadata(state_directory)?;
-        if !metadata.file_type().is_dir() || metadata.uid() != nix::unistd::geteuid().as_raw() {
-            return Err(crate::Error::History(format!(
-                "{} must be a directory owned by the current user",
-                state_directory.display()
-            )));
-        }
-        fs::set_permissions(state_directory, fs::Permissions::from_mode(0o700)).map_err(
-            |error| {
-                crate::Error::History(format!(
-                    "cannot secure state directory {}: {error}",
-                    state_directory.display()
-                ))
-            },
-        )?;
         Ok(Self {
             state_directory: state_directory.to_owned(),
             path: state_directory.join("history.events"),
@@ -160,28 +156,47 @@ impl HistoryStore {
     }
 
     pub fn stats(&self) -> crate::Result<HistoryStats> {
-        let report = self.read()?;
+        self.stats_with_corruption().map(|(stats, _)| stats)
+    }
+
+    pub(crate) fn stats_with_corruption(&self) -> crate::Result<(HistoryStats, Option<u64>)> {
+        let lock = self.open_lock()?;
+        FileExt::lock_shared(&lock)?;
+        let report = self.read_locked()?;
         let logical_events = report.events.iter().fold(0_u64, |total, event| {
             total.saturating_add(event.occurrences.max(1))
         });
-        Ok(HistoryStats {
-            events: usize::try_from(logical_events).unwrap_or(usize::MAX),
-            records: report.events.len(),
-            bytes: file_len(&self.path).saturating_add(file_len(&self.snapshot_path)),
-            torn_tail: report.torn_tail,
-            snapshot_corrupt: report.snapshot_corrupt,
-        })
+        Ok((
+            HistoryStats {
+                events: usize::try_from(logical_events).unwrap_or(usize::MAX),
+                records: report.events.len(),
+                bytes: file_len(&self.path).saturating_add(file_len(&self.snapshot_path)),
+                torn_tail: report.torn_tail,
+                snapshot_corrupt: report.snapshot_corrupt,
+            },
+            report.corrupt_offset,
+        ))
     }
 
     pub(super) fn open_lock(&self) -> crate::Result<File> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
-            .open(&self.lock_path)?;
+        let open = || {
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+                .open(&self.lock_path)
+        };
+        let file = match open() {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                crate::local_file::private_directory(&self.state_directory)?;
+                open()?
+            }
+            Err(error) => return Err(error.into()),
+        };
         ensure_private_file(&file, &self.lock_path)?;
         Ok(file)
     }
@@ -201,7 +216,10 @@ impl HistoryStore {
 
 pub(super) fn ensure_private_file(file: &File, path: &Path) -> crate::Result<()> {
     let mut metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.uid() != nix::unistd::geteuid().as_raw() {
+    if !metadata.is_file()
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+        || metadata.nlink() != 1
+    {
         return Err(crate::Error::History(format!(
             "{} must be a private regular file owned by the current user",
             path.display()

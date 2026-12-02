@@ -1,5 +1,7 @@
 use std::{collections::HashSet, io::Write, path::Path};
 
+use fs2::FileExt;
+
 use super::HistoryCommand;
 use crate::{
     config::{Config, ConfigPaths},
@@ -52,8 +54,10 @@ fn import(
     let path = path.ok_or_else(|| {
         crate::Error::History(format!("cannot determine the {shell} history path"))
     })?;
-    let source = ImportSourceState::inspect(&path)?;
     let checkpoint_path = paths.state_directory.join("imports.toml");
+    let lock = crate::local_file::open_lock(&paths.state_directory.join("imports.lock"))?;
+    FileExt::lock_exclusive(&lock)?;
+    let source = ImportSourceState::inspect(&path)?;
     let mut checkpoints = ImportCheckpoints::load(&checkpoint_path)?;
     if checkpoints.is_unchanged(shell, &source) {
         writeln!(output, "source: {}", source.path.display())?;
@@ -77,7 +81,12 @@ fn import(
             "history store is corrupt at byte {offset}; preserve it and run repair before importing"
         )));
     }
-    let mut known: HashSet<_> = existing
+    if existing.snapshot_corrupt {
+        return Err(crate::Error::History(
+            "history snapshot is corrupt; run repair before importing".into(),
+        ));
+    }
+    let known: HashSet<_> = existing
         .events
         .iter()
         .filter(|event| event.imported && event.shell == shell)
@@ -105,7 +114,6 @@ fn import(
             imported = imported.saturating_add(1);
             continue;
         }
-        known.insert(key.clone());
         pending_keys.insert(key, pending.len());
         pending.push(HistoryEventV1 {
             event_id: None,
@@ -122,12 +130,15 @@ fn import(
     }
     store.append_many(&pending)?;
 
-    let source_after = ImportSourceState::inspect(&source.path)?;
-    let checkpoint_saved = source.same_file_version(&source_after);
-    if checkpoint_saved {
+    let source_after = ImportSourceState::inspect(&source.path)
+        .ok()
+        .filter(|after| source.same_file_version(after));
+    let checkpoint_saved = source_after.is_some();
+    if let Some(source_after) = source_after {
         checkpoints.update(shell, &source_after);
         checkpoints.write_atomic(&checkpoint_path)?;
     }
+    drop(lock);
     writeln!(output, "source: {}", source.path.display())?;
     writeln!(output, "start offset: {start_offset}")?;
     writeln!(output, "imported: {imported}")?;
@@ -146,8 +157,7 @@ fn import(
 }
 
 fn write_stats(output: &mut dyn Write, store: &HistoryStore, json: bool) -> crate::Result<()> {
-    let stats = store.stats()?;
-    let report = store.read()?;
+    let (stats, corrupt_offset) = store.stats_with_corruption()?;
     if json {
         serde_json::to_writer_pretty(
             &mut *output,
@@ -158,7 +168,7 @@ fn write_stats(output: &mut dyn Write, store: &HistoryStore, json: bool) -> crat
                 "bytes": stats.bytes,
                 "torn_tail": stats.torn_tail,
                 "snapshot_corrupt": stats.snapshot_corrupt,
-                "corrupt_offset": report.corrupt_offset,
+                "corrupt_offset": corrupt_offset,
             }),
         )?;
         writeln!(output)?;
@@ -173,7 +183,7 @@ fn write_stats(output: &mut dyn Write, store: &HistoryStore, json: bool) -> crat
             "snapshot corrupt: {}",
             yes_no(stats.snapshot_corrupt)
         )?;
-        match report.corrupt_offset {
+        match corrupt_offset {
             Some(offset) => writeln!(output, "corrupt offset: {offset}")?,
             None => writeln!(output, "corrupt offset: none")?,
         }
@@ -182,17 +192,9 @@ fn write_stats(output: &mut dyn Write, store: &HistoryStore, json: bool) -> crat
 }
 
 fn prune(output: &mut dyn Write, store: &HistoryStore, keep: usize) -> crate::Result<()> {
-    let report = store.read()?;
-    if let Some(offset) = report.corrupt_offset {
-        return Err(crate::Error::History(format!(
-            "refusing to prune a corrupt store at byte {offset}"
-        )));
-    }
-    let before = report.events.len();
-    let start = before.saturating_sub(keep);
-    store.rewrite(&report.events[start..])?;
-    writeln!(output, "kept: {}", before.saturating_sub(start))?;
-    writeln!(output, "removed: {start}")?;
+    let (kept, removed) = store.prune(keep)?;
+    writeln!(output, "kept: {kept}")?;
+    writeln!(output, "removed: {removed}")?;
     Ok(())
 }
 
@@ -225,17 +227,12 @@ fn clear(output: &mut dyn Write, store: &HistoryStore, yes: bool) -> crate::Resu
             "refusing to clear without --yes; shell history files are never modified".into(),
         ));
     }
-    let original = store.path().to_owned();
-    let existed = original.exists();
-    store.clear()?;
-    if existed {
-        writeln!(
-            output,
-            "moved Hokan history to {}",
-            original.with_extension("events.cleared").display()
-        )?;
-    } else {
+    let backups = store.clear_with_backups()?;
+    if backups.is_empty() {
         writeln!(output, "Hokan history is already empty")?;
+    }
+    for backup in backups {
+        writeln!(output, "moved Hokan history to {}", backup.display())?;
     }
     Ok(())
 }

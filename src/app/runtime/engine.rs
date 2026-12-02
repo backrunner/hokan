@@ -34,30 +34,49 @@ type EngineParts = (
     Arc<CommandHelpCache>,
 );
 
+pub(super) struct LoadedHistory {
+    pub(super) store: Option<HistoryStore>,
+    pub(super) index: Arc<RwLock<HistoryIndex>>,
+    pub(super) policy: HistoryPolicy,
+    pub(super) cursor: HistoryCursor,
+    pub(super) native: HistoryIndex,
+    pub(super) warning: Option<String>,
+}
+
 pub(super) fn load_history(
     paths: &ConfigPaths,
     config: &Config,
     shell: ShellKind,
-) -> crate::Result<(
-    HistoryStore,
-    Arc<RwLock<HistoryIndex>>,
-    HistoryPolicy,
-    HistoryCursor,
-)> {
-    let store = HistoryStore::open(&paths.state_directory)?;
-    let policy = HistoryPolicy::new(config.history.max_command_bytes, &config.history.exclude)?;
+) -> crate::Result<LoadedHistory> {
+    let max_bytes = if config.history.enabled {
+        config.history.max_command_bytes
+    } else {
+        0
+    };
+    let policy = HistoryPolicy::new(max_bytes, &config.history.exclude)?;
     let mut index = HistoryIndex::default();
-    let (mut report, mut cursor) = store.read_with_cursor()?;
-    if report.snapshot_corrupt || report.corrupt_offset.is_some() {
-        store.quarantine_corrupt()?;
-        (report, cursor) = store.read_with_cursor()?;
-    }
-    if report.torn_tail {
-        store.repair_torn_tail()?;
-        (report, cursor) = store.read_with_cursor()?;
-    }
-    for event in report.events {
-        index.ingest_event(&event, &policy);
+    let mut native = HistoryIndex::default();
+    let mut store = None;
+    let mut cursor = HistoryCursor::default();
+    let mut warning = None;
+    if config.history.enabled {
+        match open_history(&paths.state_directory) {
+            Ok((opened, delta)) => {
+                store = Some(opened);
+                if let Some(delta) = delta {
+                    cursor = delta.cursor;
+                    for event in delta.events {
+                        index.ingest_event(&event, &policy);
+                    }
+                }
+            }
+            Err(error) => {
+                warning = Some(format!(
+                    "HK-HIS-OPEN {}: {error}",
+                    paths.state_directory.display()
+                ))
+            }
+        }
     }
     if config.history.enabled
         && let Some(path) = default_history_path(shell)
@@ -74,9 +93,25 @@ pub(super) fn load_history(
                 .timestamp_ms
                 .unwrap_or_else(|| now.saturating_sub((total - 1 - offset) as i64));
             index.ingest(&imported.command, timestamp, shell, None, None, &policy);
+            native.ingest(&imported.command, timestamp, shell, None, None, &policy);
         }
     }
-    Ok((store, Arc::new(RwLock::new(index)), policy, cursor))
+    Ok(LoadedHistory {
+        store,
+        index: Arc::new(RwLock::new(index)),
+        policy,
+        cursor,
+        native,
+        warning,
+    })
+}
+
+fn open_history(
+    path: &Path,
+) -> crate::Result<(HistoryStore, Option<crate::history::HistoryDelta>)> {
+    let store = HistoryStore::open(path)?;
+    let delta = store.try_read_since_repairing(HistoryCursor::default())?;
+    Ok((store, delta))
 }
 
 pub(super) fn read_history_tail(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {

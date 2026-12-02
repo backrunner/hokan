@@ -65,3 +65,40 @@ fn two_processes_append_one_hundred_thousand_events_without_loss() {
     assert!(!stats.torn_tail);
     assert!(!stats.snapshot_corrupt);
 }
+
+#[test]
+fn concurrent_imports_share_checkpoints_and_preserve_repeated_commands() {
+    let directory = tempfile::tempdir().expect("history directory");
+    let state = directory.path().join("state");
+    let sources = ["first", "second"].map(|name| {
+        let path = directory.path().join(name);
+        std::fs::write(&path, format!("echo {name}\necho {name}\n")).expect("source");
+        path
+    });
+    let mut children = Vec::new();
+    for path in sources.iter().chain(&sources) {
+        children.push(
+            Command::new(env!("CARGO_BIN_EXE_hokan"))
+                .args(["history", "import", "--shell", "bash", "--path"])
+                .arg(path)
+                .env("HOME", directory.path())
+                .env("XDG_CONFIG_HOME", directory.path().join("config"))
+                .env("HOKAN_STATE_DIR", &state)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn import"),
+        );
+    }
+    for mut child in children {
+        assert!(child.wait().expect("wait for import").success());
+    }
+    let store = hokan::history::HistoryStore::open(&state).expect("store");
+    let stats = store.stats().expect("history stats");
+    assert_eq!((stats.events, stats.records), (4, 2));
+    let checkpoints = hokan::history::ImportCheckpoints::load(&state.join("imports.toml"))
+        .expect("load checkpoints");
+    for path in sources {
+        let source = hokan::history::ImportSourceState::inspect(&path).expect("source");
+        assert!(checkpoints.is_unchanged(ShellKind::Bash, &source));
+    }
+}

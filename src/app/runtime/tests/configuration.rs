@@ -44,7 +44,7 @@ fn history_lock_contention_queues_without_double_indexing() {
         "echo queued".into(),
         Some(0),
         &mut state,
-        &store,
+        Some(&store),
         &history,
         &policy,
     )
@@ -63,7 +63,7 @@ fn history_lock_contention_queues_without_double_indexing() {
     FileExt::unlock(&lock).expect("unlock");
     state.history_retry_at = Instant::now();
     flush_pending_history(&mut state, &store).expect("flush queue");
-    sync_history(&mut state, &store, &history, &policy).expect("sync queue");
+    sync_history(&mut state, Some(&store), &history, &policy).expect("sync queue");
     assert!(state.pending_history.is_empty());
     assert_eq!(
         history

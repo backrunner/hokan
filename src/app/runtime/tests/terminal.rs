@@ -30,7 +30,7 @@ fn delayed_shell_buffer_updates_do_not_start_completion_during_a_command() {
         &mut state,
         &output,
         &worker,
-        &store,
+        Some(&store),
         &history,
         &policy,
     )
@@ -181,7 +181,7 @@ fn recoverable_shell_diagnostics_do_not_replace_notices_or_create_empty_overlays
                 &mut state,
                 &output,
                 &worker,
-                &store,
+                Some(&store),
                 &history,
                 &policy,
             )
@@ -198,7 +198,7 @@ fn recoverable_shell_diagnostics_do_not_replace_notices_or_create_empty_overlays
         &mut state,
         &output,
         &worker,
-        &store,
+        Some(&store),
         &history,
         &policy,
     )
@@ -215,7 +215,7 @@ fn recoverable_shell_diagnostics_do_not_replace_notices_or_create_empty_overlays
         &mut state,
         &output,
         &worker,
-        &store,
+        Some(&store),
         &history,
         &policy,
     )
@@ -255,7 +255,7 @@ fn initial_prompt_does_not_reclaim_a_command_already_queued_by_enter() {
             &mut state,
             &output,
             &worker,
-            &store,
+            Some(&store),
             &history,
             &policy,
         )

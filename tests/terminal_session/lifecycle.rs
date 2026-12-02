@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn shell_remains_usable_when_the_state_directory_is_blocked() {
+    if !command_exists("zsh") {
+        return;
+    }
+    let (home, work) = fixture_directories();
+    let blocked = home.path().join("blocked-state");
+    fs::write(&blocked, "keep this file").expect("blocking file");
+    let mut command = CommandBuilder::new(hokan_test_bin());
+    command.arg("--shell");
+    command.arg("zsh");
+    configure_command(&mut command, &home, &work);
+    command.env("HOKAN_STATE_DIR", &blocked);
+    let mut terminal =
+        TerminalSession::spawn_command_with_private_cpr(home, work, command, 2, true);
+    terminal.wait_for_bytes_since(0, b"HK-HIS-OPEN");
+    terminal.wait_for_screen("HK> ");
+    terminal.write(b"printf '%s%s\\n' STATE_ OK\r");
+    terminal.wait_for_bare_row("STATE_OK");
+    terminal.exit_shell();
+    assert_eq!(
+        fs::read_to_string(blocked).expect("blocking file"),
+        "keep this file"
+    );
+}
+
+#[test]
 fn delayed_cursor_reply_does_not_type_29r_at_the_prompt() {
     if !command_exists("zsh") {
         return;

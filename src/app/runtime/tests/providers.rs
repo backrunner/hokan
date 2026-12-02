@@ -173,7 +173,7 @@ fn child_shell_path_event_refreshes_the_shared_provider_cache() {
         &mut state,
         &output,
         &worker,
-        &store,
+        Some(&store),
         &history,
         &policy,
     )
