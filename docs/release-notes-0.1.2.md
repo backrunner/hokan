@@ -23,6 +23,8 @@ descriptions and split-terminal inheritance synchronized.
   the process-group leader exits (for example `cat file | less`), uses direct
   `/proc` inspection and `/proc/self/comm` updates on Linux, and no longer lets
   `OSC 1` icon titles or empty `OSC 0`/`OSC 2` payloads suppress title sync.
+- Updates `serde_json` to `1.0.157` (addressing RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650) and replaces the yanked `pin-project-lite` release.
 
 ## Upgrade
 

@@ -1,6 +1,7 @@
 //! Loopback HTTP mock shared by the `oauth` flow tests. Distinct from
 //! `crate::ai::test_support`: this variant supports extra response headers
-//! (the Codex 429 test needs `Retry-After`) and fails hard on write errors.
+//! (the Codex 429 test needs `Retry-After`) and fails hard on unexpected write
+//! errors while allowing peer hang-ups when a client rejects an oversize body.
 
 use std::{
     io::{Read, Write},
@@ -119,8 +120,14 @@ fn write_response(stream: &mut TcpStream, status: &str, body: &[u8], extra: &str
         body.len()
     )
     .expect("write headers");
-    stream.write_all(body).expect("write body");
-    stream.flush().expect("flush response");
+    if let Err(error) = stream.write_all(body).and_then(|()| stream.flush())
+        && !matches!(
+            error.kind(),
+            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+        )
+    {
+        panic!("write body: {error:?}");
+    }
 }
 
 pub(super) fn request_path(request: &[u8]) -> String {

@@ -22,6 +22,8 @@ descriptions and split-terminal inheritance synchronized.
 - Track active foreground pipeline members after leader exit, use `/proc` and
   `/proc/self/comm` on Linux, and prevent `OSC 1` or empty titles from
   suppressing title sync.
+- Update `serde_json` (`1.0.157`, fixing RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650) and `pin-project-lite`.
 
 Existing installations can update with `hokan upgrade --channel stable --yes`.
 Restart Hokan and run `hokan install` once to apply editor tab-title settings.
