@@ -42,6 +42,8 @@ max_rows = 8
 max_width = 76
 color = "auto"
 nerd_fonts = true
+sync_title = true
+title_mode = "command"
 show_hidden = false
 ```
 
@@ -50,6 +52,7 @@ show_hidden = false
 - `max_width` has range `40–240` columns.
 - `color` accepts `auto`, `always`, or `never`. `NO_COLOR=1` also selects a plain terminal for the AI wizard.
 - Set `nerd_fonts = false` if icons appear as empty squares.
+- `sync_title` publishes terminal titles via `OSC 0` (default `true`). `title_mode` accepts `"command"` (default, sanitized command summaries such as `npm run dev` or `cargo test`) or `"process"` (bare foreground executable name). Both reload live.
 
 ## Keys
 

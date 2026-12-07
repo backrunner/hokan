@@ -3,6 +3,30 @@ title: Changelog
 description: Hokan release notes covering completion speed and accuracy, shell integration, and updates.
 ---
 
+## v0.1.2
+
+Terminal tabs in Cursor, VS Code, and other terminals now show what each
+session is actually running instead of `hokan`, while keeping working-directory
+descriptions and split-terminal inheritance synchronized.
+
+- Publish sanitized command summaries by default (`ui.title_mode = "command"`,
+  such as `npm run dev`, `cargo test`, or `python3 app.py`), stripping env
+  assignments, URLs, credentials, and sensitive flags. Use `"process"` for
+  executable names only or `sync_title = false` to disable.
+- `hokan install` detects installed Cursor / VS Code-family editors and safely
+  sets `"terminal.integrated.tabs.title": "${sequence}"` when unset or still
+  `"${process}"` (pass `--skip-editor-title` to opt out); `hokan doctor`
+  checks editor title readiness.
+- Synchronize working directories via `OSC 7` and trusted VS Code / Cursor
+  `OSC 633;P;Cwd` while isolating `VSCODE_NONCE` from child commands.
+- Track active foreground pipeline members after leader exit, use `/proc` and
+  `/proc/self/comm` on Linux, and prevent `OSC 1` or empty titles from
+  suppressing title sync.
+
+Existing installations can update with `hokan upgrade --channel stable --yes`.
+Restart Hokan and run `hokan install` once to apply editor tab-title settings.
+[Release downloads](https://github.com/backrunner/hokan/releases/tag/v0.1.2)
+
 ## v0.1.1
 
 File, executable, and history suggestions appear sooner while typing. In a

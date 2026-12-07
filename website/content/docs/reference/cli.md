@@ -17,9 +17,10 @@ Run `hokan --help` or append `--help` to a subcommand for the complete current a
 | `hokan --shell zsh` | Select `zsh`, `bash`, or `fish` explicitly |
 | `hokan --login` | Start the child as a login shell |
 | `hokan --version` / `hokan -V` | Print the installed version |
-| `hokan install` | Install or update shell integration |
+| `hokan install` | Install or update shell integration and editor tab-title settings |
 | `hokan install --on-demand` | Install the `hk` command without automatic startup |
 | `hokan install --rc-file <path>` | Select an explicit rc file |
+| `hokan install --skip-editor-title` | Skip updating Cursor / VS Code `terminal.integrated.tabs.title` |
 | `hokan setup` | Compatibility alias for `install` |
 | `hokan init zsh` | Print shell integration code |
 | `hokan doctor --json` | Inspect the environment as stable JSON |

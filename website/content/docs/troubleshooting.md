@@ -54,6 +54,10 @@ reset
 
 `stty sane` restores TTY attributes. The escape sequences disable bracketed paste and restore the text style and visible cursor. `reset` resets more emulator state if the earlier steps are insufficient.
 
+## Terminal tabs always show hokan
+
+Cursor, VS Code, Windsurf, VSCodium, and other VS Code-family editors default `terminal.integrated.tabs.title` to `"${process}"`, which displays the outer PTY wrapper (`hokan`) instead of Hokan's `OSC 0` title. Run `hokan install` to automatically configure installed editors to use `"${sequence}"` (preserving JSONC comments and custom values), or add `"terminal.integrated.tabs.title": "${sequence}"` to the editor's user `settings.json`. Check status with `hokan doctor`.
+
 ## Icons appear as squares
 
 Set `ui.nerd_fonts = false` for text labels, or select a Nerd Font in your terminal. If borders also render incorrectly, verify the UTF-8 locale (`LANG` / `LC_CTYPE`).
