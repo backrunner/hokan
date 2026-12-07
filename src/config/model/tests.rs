@@ -122,6 +122,28 @@ fn cd_enter_behavior_defaults_and_preferences_roundtrip() {
 }
 
 #[test]
+fn title_mode_defaults_to_command_and_roundtrips() {
+    let default_config: Config = toml::from_str("").expect("default config");
+    assert_eq!(default_config.ui.title_mode, TitleMode::Command);
+
+    for (value, expected) in [
+        ("command", TitleMode::Command),
+        ("process", TitleMode::Process),
+    ] {
+        let config: Config = toml::from_str(&format!("[ui]\ntitle_mode = \"{value}\"\n"))
+            .expect("title_mode config");
+        config.validate().expect("valid title_mode");
+        assert_eq!(config.ui.title_mode, expected);
+        let rendered = toml::to_string(&config).expect("serialize");
+        assert_eq!(
+            toml::from_str::<Config>(&rendered).expect("roundtrip"),
+            config
+        );
+    }
+    assert!(toml::from_str::<Config>("[ui]\ntitle_mode = \"invalid\"\n").is_err());
+}
+
+#[test]
 fn validates_debug_log_bounds() {
     let mut config = Config::default();
     config.logging.enabled = true;

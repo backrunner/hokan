@@ -1,4 +1,5 @@
 mod command_probe;
+pub(crate) mod editor;
 pub(crate) mod fonts;
 mod probe;
 

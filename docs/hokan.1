@@ -65,7 +65,15 @@ overlay icons render; use
 .B --skip-font
 to opt out, or
 .BR "nerd_fonts = false"
-in the [ui] section to disable the icon column entirely.
+in the [ui] section to disable the icon column entirely. It also detects
+installed VS Code-family editors (Cursor, VS Code, Windsurf, VSCodium, and
+similar) and updates default/unset
+.B terminal.integrated.tabs.title
+entries to
+.B ${sequence}
+while preserving JSONC comments and custom values; use
+.B --skip-editor-title
+to opt out.
 .TP
 .B setup
 Compatibility alias for
@@ -83,7 +91,7 @@ to always preserve the executable.
 .TP
 .B doctor [--json]
 Inspect TTY, terminal, shell, configuration, directory permissions, AI, Nerd
-Font coverage, and active shell integration state.
+Font coverage, editor tab-title configuration, and active shell integration state.
 .TP
 .BI "config " path|show|validate|init
 Inspect, validate, or initialize the TOML configuration.

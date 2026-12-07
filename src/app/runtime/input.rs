@@ -141,10 +141,28 @@ pub(super) fn handle_input_event(
         // command as foreground before forwarding it so a fast-starting TUI
         // cannot change terminal modes before the output actor snapshots the
         // shell baseline.
-        if !state.foreground_process() && matches!(event.kind, InputKind::Enter) {
-            state.queued_startup_enter = true;
-            state.begin_foreground(worker);
-            output.set_foreground_and_wait(true).map_err(output_error)?;
+        if !state.foreground_process() {
+            if matches!(event.kind, InputKind::Enter) {
+                let bash_command = (state.shell == ShellKind::Bash
+                    && state.buffer.sync != crate::completion::SyncQuality::Uncertain)
+                    .then(|| state.buffer.text.clone());
+                state.queued_startup_enter = true;
+                state.begin_foreground(worker);
+                output.set_foreground_and_wait(true).map_err(output_error)?;
+                if state.sync_title
+                    && state.title_mode == crate::config::TitleMode::Command
+                    && let Some(command_text) = bash_command
+                    && let Some(summary) =
+                        super::title_summary::summarize_command(&command_text, state.shell)
+                {
+                    state.pending_command_title = Some((
+                        summary,
+                        Instant::now() + super::title::COMMAND_TITLE_BUILTIN_DELAY,
+                    ));
+                }
+            } else if state.shell == ShellKind::Bash {
+                let _ = state.buffer.apply_mirrored(&event.kind);
+            }
         }
         pty.write_all(child_bytes)?;
         return Ok(());
@@ -306,10 +324,26 @@ pub(super) fn handle_input_event(
     state.history_navigation = false;
 
     if matches!(event.kind, InputKind::Enter) {
+        let bash_command = (state.shell == ShellKind::Bash
+            && state.buffer.sync != crate::completion::SyncQuality::Uncertain)
+            .then(|| state.buffer.text.clone());
         state.pending_command = Some(state.buffer.text.clone());
         state.begin_foreground(worker);
         output.hide_overlay().map_err(output_error)?;
         output.set_foreground_and_wait(true).map_err(output_error)?;
+        if state.sync_title
+            && state.title_mode == crate::config::TitleMode::Command
+            && let Some(command_text) = bash_command
+            && let Some(summary) =
+                super::title_summary::summarize_command(&command_text, state.shell)
+        {
+            state.pending_command_title = Some((
+                summary,
+                Instant::now() + super::title::COMMAND_TITLE_BUILTIN_DELAY,
+            ));
+        } else {
+            state.pending_command_title = None;
+        }
         pty.write_all(child_bytes)?;
         return Ok(());
     }
@@ -570,6 +604,18 @@ fn execute_text(
     state.begin_foreground(worker);
     output.hide_overlay().map_err(output_error)?;
     output.set_foreground_and_wait(true).map_err(output_error)?;
+    if state.shell == ShellKind::Bash
+        && state.sync_title
+        && state.title_mode == crate::config::TitleMode::Command
+        && let Some(summary) = super::title_summary::summarize_command(&text, state.shell)
+    {
+        state.pending_command_title = Some((
+            summary,
+            Instant::now() + super::title::COMMAND_TITLE_BUILTIN_DELAY,
+        ));
+    } else {
+        state.pending_command_title = None;
+    }
     match state.shell {
         ShellKind::Zsh => {
             session.write_edit(&text, text.len())?;

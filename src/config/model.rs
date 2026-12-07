@@ -298,6 +298,8 @@ pub struct UiConfig {
     pub nerd_fonts: bool,
     /// Publish shell/foreground program titles through OSC 0.
     pub sync_title: bool,
+    /// What Hokan publishes for foreground commands when `sync_title = true`.
+    pub title_mode: TitleMode,
     /// Removed in favor of `nerd_fonts`; accepted so old configs still load.
     #[serde(skip_serializing)]
     pub ascii_icons: Option<bool>,
@@ -415,10 +417,23 @@ impl Default for UiConfig {
             color: "auto".into(),
             nerd_fonts: true,
             sync_title: true,
+            title_mode: TitleMode::Command,
             ascii_icons: None,
             show_hidden: false,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TitleMode {
+    /// Publish a sanitized command summary (for example `npm run dev` or
+    /// `cargo test`), falling back to the foreground process name.
+    #[default]
+    Command,
+    /// Publish only the foreground executable basename (for example `node` or
+    /// `cargo`).
+    Process,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

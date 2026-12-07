@@ -9,6 +9,7 @@ mod results;
 mod shutdown;
 mod state;
 mod title;
+mod title_summary;
 mod worker;
 
 #[cfg(test)]
@@ -144,6 +145,14 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
         .handle()
         .configure_title(config.ui.sync_title.then(|| shell.name().to_owned()))
         .map_err(output_error)?;
+    output
+        .handle()
+        .configure_cwd(Some(build_cwd_sync_config()))
+        .map_err(output_error)?;
+    output
+        .handle()
+        .sync_cwd(initial_cwd.clone())
+        .map_err(output_error)?;
     let mut title_probe = title::ForegroundTitleProbe::start();
     // Normalize any mode leaked by a previous process before child output is
     // forwarded. Native line editors re-enable bracketed paste themselves.
@@ -191,6 +200,8 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
         help,
     );
     state.native_history = native_history;
+    state.sync_title = config.ui.sync_title;
+    state.title_mode = config.ui.title_mode;
     let mut decoder = InputDecoder::default();
     let mut reply_router = TerminalReplyRouter::default();
     let tmux_cursor_probe = TmuxCursorProbe::start_from_env();
@@ -410,9 +421,25 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
             auto_update.tick(&config.update, now);
         }
         detect_foreground_process(&mut state, &pty, output.handle(), &worker)?;
+        if config.ui.sync_title && state.foreground_process() {
+            if let Some((summary, deadline)) = state.pending_command_title.as_ref()
+                && (pty.shell_is_foreground() == Some(false) || now >= *deadline)
+            {
+                let summary = summary.clone();
+                state.pending_command_title = None;
+                output
+                    .handle()
+                    .command_title(summary)
+                    .map_err(output_error)?;
+            }
+        } else {
+            state.pending_command_title = None;
+        }
         if let Some(probe) = &mut title_probe {
             probe.tick(
                 config.ui.sync_title && state.foreground_process(),
+                config.ui.title_mode == crate::config::TitleMode::Command,
+                state.pending_command_title.is_some(),
                 &pty,
                 output.handle(),
                 now,
@@ -538,6 +565,24 @@ fn spawn_input_reader() -> crate::Result<Receiver<Vec<u8>>> {
 
 pub(super) fn output_error(error: crate::terminal::OutputError) -> crate::Error {
     crate::Error::Runtime(error.to_string())
+}
+
+fn build_cwd_sync_config() -> crate::terminal::CwdSyncConfig {
+    let vscode_mode = std::env::var("TERM_PROGRAM").ok().as_deref() == Some("vscode")
+        && std::env::var_os("TMUX").is_none();
+    let vscode_nonce = vscode_mode
+        .then(|| {
+            std::env::var("VSCODE_NONCE")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+        .flatten();
+    let hostname = std::env::var("HOSTNAME").unwrap_or_default();
+    crate::terminal::CwdSyncConfig {
+        vscode_mode,
+        vscode_nonce,
+        hostname,
+    }
 }
 
 struct OutputLease {

@@ -58,6 +58,9 @@ enum Command {
         /// Skip the Nerd Font check and bootstrap install.
         #[arg(long)]
         skip_font: bool,
+        /// Skip configuring Cursor / VS Code terminal tab titles (`${sequence}`).
+        #[arg(long)]
+        skip_editor_title: bool,
     },
 
     /// Remove Hokan; installer-managed binaries are removed, while user data is preserved.
@@ -210,6 +213,7 @@ pub fn run<W: Write>(cli: Cli, output: &mut W) -> crate::Result<Option<SessionOp
             managed_install,
             man_page,
             skip_font,
+            skip_editor_title,
         }) => {
             install::run_install(
                 output,
@@ -219,6 +223,7 @@ pub fn run<W: Write>(cli: Cli, output: &mut W) -> crate::Result<Option<SessionOp
                 managed_install,
                 man_page.as_deref(),
                 skip_font,
+                skip_editor_title,
             )?;
             Ok(None)
         }
@@ -322,12 +327,13 @@ mod tests {
     #[test]
     fn install_is_primary_and_setup_remains_an_alias() {
         for command in ["install", "setup"] {
-            let cli = Cli::try_parse_from(["hokan", command, "--on-demand"])
+            let cli = Cli::try_parse_from(["hokan", command, "--on-demand", "--skip-editor-title"])
                 .expect("install command should parse");
             assert!(matches!(
                 cli.command,
                 Some(Command::Install {
                     on_demand: true,
+                    skip_editor_title: true,
                     ..
                 })
             ));

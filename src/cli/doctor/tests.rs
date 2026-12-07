@@ -492,3 +492,67 @@ fn update_exe_in_a_system_directory_is_a_warning() {
 
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("restore bin");
 }
+
+#[test]
+fn editor_title_doctor_check_reports_defaults_configured_and_custom_states() {
+    use super::checks::{inspect_editor_title, inspect_editor_title_reports};
+    use crate::platform::editor::{EditorTarget, EditorTitleReport, EditorTitleStatus};
+
+    let mut disabled = Config::default();
+    disabled.ui.sync_title = false;
+    assert_eq!(
+        inspect_editor_title(Some(&disabled)).level,
+        CheckLevel::NotApplicable
+    );
+
+    assert_eq!(
+        inspect_editor_title_reports(&[], false).level,
+        CheckLevel::NotApplicable
+    );
+    let inside_without_dir = inspect_editor_title_reports(&[], true);
+    assert_eq!(inside_without_dir.level, CheckLevel::Warn);
+    assert!(inside_without_dir.detail.contains("${sequence}"));
+
+    let cursor = EditorTarget {
+        name: "Cursor",
+        settings_path: PathBuf::from("/tmp/Cursor/User/settings.json"),
+    };
+    let code = EditorTarget {
+        name: "VS Code",
+        settings_path: PathBuf::from("/tmp/Code/User/settings.json"),
+    };
+
+    let warn = inspect_editor_title_reports(
+        &[
+            EditorTitleReport {
+                editor: cursor.clone(),
+                status: EditorTitleStatus::DefaultProcess,
+            },
+            EditorTitleReport {
+                editor: code.clone(),
+                status: EditorTitleStatus::Configured("${sequence}".into()),
+            },
+        ],
+        true,
+    );
+    assert_eq!(warn.level, CheckLevel::Warn);
+    assert!(warn.detail.contains("Cursor still uses ${process}"));
+    assert!(warn.detail.contains("hokan install"));
+
+    let ok = inspect_editor_title_reports(
+        &[
+            EditorTitleReport {
+                editor: cursor,
+                status: EditorTitleStatus::Configured("${sequence}".into()),
+            },
+            EditorTitleReport {
+                editor: code,
+                status: EditorTitleStatus::Custom("${cwdFolder}".into()),
+            },
+        ],
+        true,
+    );
+    assert_eq!(ok.level, CheckLevel::Ok);
+    assert!(ok.detail.contains("Cursor uses ${sequence}"));
+    assert!(ok.detail.contains("VS Code"));
+}

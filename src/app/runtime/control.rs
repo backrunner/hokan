@@ -57,7 +57,11 @@ pub(super) fn handle_control_message(
             } else {
                 sync_history(state, store, history, policy)?;
             }
-            state.cwd = cwd;
+            state.cwd = cwd.clone();
+            if !queued_enter {
+                state.pending_command_title = None;
+            }
+            output.sync_cwd(cwd).map_err(output_error)?;
             state.history_only = false;
             state.history_navigation = false;
             state.need_cpr = !queued_enter;
@@ -104,9 +108,23 @@ pub(super) fn handle_control_message(
             // exceeded the control-frame budget. Leave pending_command empty
             // so history falls back to the shell's own records instead of
             // persisting a stale mirror or an empty row.
+            let title_command = (!command.is_empty()).then(|| command.clone());
             state.pending_command = (!command.is_empty()).then_some(command);
             output.hide_overlay().map_err(output_error)?;
             output.set_foreground(true).map_err(output_error)?;
+            if state.sync_title
+                && state.title_mode == crate::config::TitleMode::Command
+                && let Some(command_text) = title_command
+                && let Some(summary) =
+                    super::title_summary::summarize_command(&command_text, state.shell)
+            {
+                state.pending_command_title = Some((
+                    summary,
+                    Instant::now() + super::title::COMMAND_TITLE_BUILTIN_DELAY,
+                ));
+            } else {
+                state.pending_command_title = None;
+            }
         }
         ControlMessage::Event(ShellEvent::CommandEnd {
             exit_code,
@@ -115,8 +133,10 @@ pub(super) fn handle_control_message(
         }) => {
             state.cancel_ai();
             state.pending_command = None;
+            state.pending_command_title = None;
             record_history(command, Some(exit_code), state, store, history, policy)?;
-            state.cwd = cwd;
+            state.cwd = cwd.clone();
+            output.sync_cwd(cwd).map_err(output_error)?;
         }
         ControlMessage::Diagnostic(diagnostic) => {
             if let Some(log) = &state.debug_log {
@@ -190,6 +210,11 @@ pub(super) fn handle_config_reload(
             output
                 .configure_title(live.ui.sync_title.then(|| state.shell.name().to_owned()))
                 .map_err(output_error)?;
+            state.sync_title = live.ui.sync_title;
+            state.title_mode = live.ui.title_mode;
+            if !live.ui.sync_title || live.ui.title_mode != crate::config::TitleMode::Command {
+                state.pending_command_title = None;
+            }
             *config = live;
             if state.editing()
                 && state.buffer.sync != SyncQuality::Uncertain

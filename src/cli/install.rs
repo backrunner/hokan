@@ -40,6 +40,7 @@ struct InstallReceipt {
     integrations: Vec<ReceiptTarget>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_install(
     output: &mut dyn Write,
     shell: Option<ShellKind>,
@@ -48,6 +49,7 @@ pub fn run_install(
     managed_install: bool,
     man_page: Option<&Path>,
     skip_font: bool,
+    skip_editor_title: bool,
 ) -> crate::Result<()> {
     let executable = env::current_exe()?;
     run_install_with_executable(
@@ -58,6 +60,7 @@ pub fn run_install(
         managed_install,
         man_page,
         skip_font,
+        skip_editor_title,
         &executable,
     )
 }
@@ -71,6 +74,7 @@ fn run_install_with_executable(
     managed_install: bool,
     man_page: Option<&Path>,
     skip_font: bool,
+    skip_editor_title: bool,
     executable: &Path,
 ) -> crate::Result<()> {
     let receipt_path = receipt_path(executable)?;
@@ -107,8 +111,71 @@ fn run_install_with_executable(
     if !skip_font {
         write_font_setup(output);
     }
+    if !skip_editor_title {
+        write_editor_title_setup(output);
+    }
     writeln!(output, "ready: open a new terminal session to start Hokan")?;
     Ok(())
+}
+
+/// Configures `"terminal.integrated.tabs.title": "${sequence}"` in installed
+/// VS Code-family editors (Cursor, VS Code, Windsurf, ...) whose setting is
+/// still absent or `"${process}"`. Failures are reported, never fatal.
+fn write_editor_title_setup(output: &mut dyn Write) {
+    if title_sync_disabled_by_config() {
+        let _ = writeln!(output, "editor title: skipped (ui.sync_title = false)");
+        return;
+    }
+    let editors = crate::platform::editor::detect_installed_editors();
+    write_editor_title_setup_for(output, &editors);
+}
+
+fn write_editor_title_setup_for(
+    output: &mut dyn Write,
+    editors: &[crate::platform::editor::EditorTarget],
+) {
+    use crate::platform::editor::{EditorTitleOutcome, configure_editor_titles_for};
+
+    for update in configure_editor_titles_for(editors) {
+        match update.outcome {
+            EditorTitleOutcome::Configured => {
+                let _ = writeln!(
+                    output,
+                    "editor title: configured {} ({})",
+                    update.editor.name,
+                    update.editor.settings_path.display()
+                );
+            }
+            EditorTitleOutcome::AlreadyConfigured => {
+                let _ = writeln!(
+                    output,
+                    "editor title: already configured for {}",
+                    update.editor.name
+                );
+            }
+            EditorTitleOutcome::SkippedCustom(value) => {
+                let _ = writeln!(
+                    output,
+                    "editor title: kept custom setting for {} (terminal.integrated.tabs.title = {:?})",
+                    update.editor.name, value
+                );
+            }
+            EditorTitleOutcome::Failed(error) => {
+                let _ = writeln!(
+                    output,
+                    "editor title: could not update {} ({error}) — set \"terminal.integrated.tabs.title\": \"${{sequence}}\" manually",
+                    update.editor.name
+                );
+            }
+        }
+    }
+}
+
+fn title_sync_disabled_by_config() -> bool {
+    crate::config::ConfigPaths::discover()
+        .and_then(|paths| crate::config::Config::load(&paths.config_file))
+        .map(|config| !config.ui.sync_title)
+        .unwrap_or(false)
 }
 
 /// Bootstraps a Nerd Font when the overlay would otherwise render
@@ -453,6 +520,7 @@ mod tests {
             true,
             Some(&man_page),
             true,
+            true,
             &executable,
         )
         .expect("managed install");
@@ -494,6 +562,7 @@ mod tests {
             true,
             Some(&man_page),
             true,
+            true,
             &executable,
         )
         .expect("managed install");
@@ -522,6 +591,7 @@ mod tests {
             false,
             false,
             None,
+            true,
             true,
             &executable,
         )
@@ -563,6 +633,7 @@ mod tests {
             true,
             Some(&unrelated),
             true,
+            true,
             &executable,
         )
         .expect_err("unexpected man path must be rejected");
@@ -572,5 +643,60 @@ mod tests {
         assert!(executable.exists());
         assert!(!rc_file.exists());
         assert!(!receipt_path(&executable).expect("receipt path").exists());
+    }
+
+    #[test]
+    fn editor_title_setup_configures_defaults_and_preserves_custom_values() {
+        use crate::platform::editor::EditorTarget;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let cursor_settings = directory.path().join("Cursor/User/settings.json");
+        let code_settings = directory.path().join("Code/User/settings.json");
+        let windsurf_settings = directory.path().join("Windsurf/User/settings.json");
+        for path in [&cursor_settings, &code_settings, &windsurf_settings] {
+            fs::create_dir_all(path.parent().expect("parent")).expect("user dir");
+        }
+        fs::write(&cursor_settings, "{\n  // cursor settings\n  \"a\": 1\n}\n").expect("cursor");
+        fs::write(
+            &code_settings,
+            "{\n  \"terminal.integrated.tabs.title\": \"${cwdFolder}\"\n}\n",
+        )
+        .expect("code");
+        fs::write(&windsurf_settings, "{ broken json").expect("windsurf");
+
+        let editors = vec![
+            EditorTarget {
+                name: "Cursor",
+                settings_path: cursor_settings.clone(),
+            },
+            EditorTarget {
+                name: "VS Code",
+                settings_path: code_settings.clone(),
+            },
+            EditorTarget {
+                name: "Windsurf",
+                settings_path: windsurf_settings,
+            },
+        ];
+
+        let mut first = Vec::new();
+        write_editor_title_setup_for(&mut first, &editors);
+        let first = String::from_utf8(first).expect("utf8");
+        assert!(first.contains("configured Cursor"), "{first}");
+        assert!(first.contains("kept custom setting for VS Code"), "{first}");
+        assert!(first.contains("could not update Windsurf"), "{first}");
+
+        let cursor_contents = fs::read_to_string(&cursor_settings).expect("read cursor");
+        assert!(cursor_contents.contains("// cursor settings"));
+        assert!(cursor_contents.contains("\"terminal.integrated.tabs.title\": \"${sequence}\""));
+        assert_eq!(
+            fs::read_to_string(&code_settings).expect("read code"),
+            "{\n  \"terminal.integrated.tabs.title\": \"${cwdFolder}\"\n}\n"
+        );
+
+        let mut second = Vec::new();
+        write_editor_title_setup_for(&mut second, &editors[..1]);
+        let second = String::from_utf8(second).expect("utf8");
+        assert!(second.contains("already configured for Cursor"), "{second}");
     }
 }

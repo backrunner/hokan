@@ -43,23 +43,36 @@ HOKAN_AUTO_START=0 zsh -l
 
 ## 终端标题始终显示 hokan
 
-PTY 包装模式下，宿主终端识别到的外层前台进程仍是 `hokan`。Hokan 默认通过标准
-OSC 0 同步显示标题：提示符处显示 `zsh` / `bash` / `fish`，运行前台程序时显示内层
-PTY 前台进程组首进程的可执行文件名，不携带命令参数。进程查询在后台执行，有超时
-和刷新间隔；很快结束的命令可能不会显示，查询不可用时保留当前标题。
+PTY 包装模式下，宿主终端识别到的外层前台进程仍是 `hokan`（在 macOS 上内核 `p_comm`
+无法在运行期改写；在 Linux 上 Hokan 会同步更新 `/proc/self/comm`）。Hokan 默认通过标准
+OSC 0 同步显示标题：提示符处显示 `zsh` / `bash` / `fish`，运行命令时按 `ui.title_mode`
+输出：
 
-程序自己的 OSC 0/1/2 标题会透传，并在本次命令内优先于 Hokan 的自动标题。
-启动时已发送标题的 shell/主题继续管理提示符标题。如果希望完全由自己的主题管理，
-设置（支持热重载）：
+- `title_mode = "command"`（默认）：基于正在执行的命令生成脱敏摘要（例如 `npm run dev`、
+  `cargo test`、`python3 app.py`、`ssh prod`），自动过滤环境变量赋值、URL、凭据与敏感参数；
+  遇到 `fg` / 子 shell 等场景时回退到内层 PTY 前台进程组中的活跃进程名。
+- `title_mode = "process"`：仅显示内层 PTY 前台进程组中活跃进程的可执行文件名。
+
+程序自己的非空 OSC 0/2 标题会透传，并在本次命令内优先于 Hokan 的自动标题；纯图标标题
+OSC 1 与空标题不会误抑制同步。启动时已发送窗口标题的 shell/主题继续管理提示符标题。
+如果希望切换模式或完全由自己的主题管理，设置（均支持热重载）：
 
 ```toml
 [ui]
-sync_title = false
+sync_title = true
+title_mode = "command" # 或 "process"；设置 sync_title = false 可完全关闭
 ```
 
-- **Cursor / VS Code**：在用户设置 JSON 中设置
-  `"terminal.integrated.tabs.title": "${sequence}"`。`${process}` 读取外层进程名，
-  无法通过 OSC 改成内层程序名；手动重命名的终端标签也可能覆盖动态标题。
+Hokan 还会同步当前工作目录（通用终端发送 `OSC 7`，VS Code / Cursor 注入环境下发送带
+nonce 的 `OSC 633;P;Cwd` 并将 `VSCODE_NONCE` 与内层命令隔离），使标签页的 `${cwdFolder}`
+描述和分屏继承目录保持准确；如果 shell 或主题已自行发送目录序列，Hokan 会自动让权。
+
+- **Cursor / VS Code / Windsurf / VSCodium 等**：编辑器默认的
+  `"terminal.integrated.tabs.title": "${process}"` 读取外层进程名，不会展示 OSC 标题。
+  运行 `hokan install` 时会自动检测已安装的编辑器，并在保留 JSONC 注释与自定义配置的前提下
+  将未设置或仍为 `"${process}"` 的项更新为 `"${sequence}"`（可用 `--skip-editor-title`
+  跳过）；也可以用 `hokan doctor` 检查当前状态，或在用户设置 JSON 中手动配置：
+  `"terminal.integrated.tabs.title": "${sequence}"`。手动重命名的终端标签仍会覆盖动态标题。
 - **macOS Terminal**：在设置 → 描述文件 → 当前配置的「窗口」/「标签页」标题选项
   中取消「活跃进程名称」，避免标题继续附加外层的 `hokan`。如果启用了「Shell 命令
   名称」，也可以取消这个附加项。
@@ -69,7 +82,7 @@ sync_title = false
 - **SSH**：标准标题序列随终端输出传输；远端程序自己的标题仍然优先。宿主终端和
   中间复用器需要允许程序设置标题。
 
-标题同步不会修改宿主终端设置，也不会改变进程身份或关闭窗口时的确认策略。
+以上设置只改变标题展示，不会改变外层进程身份或关闭窗口时的确认策略。
 
 ## 终端没有回显或输入模式异常
 

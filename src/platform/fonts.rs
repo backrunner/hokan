@@ -339,7 +339,7 @@ fn configured_fonts(
         Terminal::ITerm2 => iterm_fonts(run_command),
         Terminal::Kitty => kitty_fonts(&config_root(home, get_env)),
         Terminal::Alacritty => alacritty_fonts(&config_root(home, get_env)),
-        Terminal::VsCode => vscode_fonts(home, os),
+        Terminal::VsCode => vscode_fonts(home, os, get_env),
         Terminal::Zed => zed_fonts(&config_root(home, get_env)),
         _ => None,
     }
@@ -423,16 +423,17 @@ fn alacritty_fonts(config_root: &Path) -> Option<Vec<String>> {
     (!fonts.is_empty()).then_some(fonts)
 }
 
-/// VS Code uses `terminal.integrated.fontFamily`, falling back to
-/// `editor.fontFamily`. settings.json allows comments, so scan the text
-/// instead of parsing JSON.
-fn vscode_fonts(home: &Path, os: &str) -> Option<Vec<String>> {
-    let settings = match os {
-        "macos" => home.join("Library/Application Support/Code/User/settings.json"),
-        "windows" => home.join("AppData/Roaming/Code/User/settings.json"),
-        _ => home.join(".config/Code/User/settings.json"),
-    };
-    let contents = fs::read_to_string(settings).ok()?;
+/// VS Code-family editors (Cursor, VS Code, Windsurf, ...) use
+/// `terminal.integrated.fontFamily`, falling back to `editor.fontFamily`.
+/// settings.json allows comments, so scan the text instead of parsing JSON.
+fn vscode_fonts(
+    home: &Path,
+    os: &str,
+    get_env: &dyn Fn(&str) -> Option<String>,
+) -> Option<Vec<String>> {
+    let contents = super::editor::active_vscode_family_settings(home, os, get_env)
+        .into_iter()
+        .find_map(|path| fs::read_to_string(path).ok())?;
     let value = |key: &str| {
         Regex::new(&format!(r#""{key}"\s*:\s*"([^"]+)""#))
             .ok()?

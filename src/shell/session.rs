@@ -107,6 +107,17 @@ impl ShellSession {
     ) -> crate::Result<CommandBuilder> {
         let mut command = CommandBuilder::new(self.executable.clone());
         command.env_remove("HOKAN_INTEGRATION_DIR");
+        // When Hokan intercepts VS Code / Cursor's automatic shell-integration
+        // injection, Hokan captures `VSCODE_NONCE` for trusted `OSC 633;P;Cwd`
+        // reporting and strips it from the inner shell so untrusted commands
+        // cannot read or spoof the nonce.
+        if env::var("TERM_PROGRAM").ok().as_deref() == Some("vscode")
+            && env::var("VSCODE_INJECTION").ok().as_deref() == Some("1")
+            && env::var_os("TMUX").is_none()
+        {
+            command.env_remove("VSCODE_NONCE");
+            command.env_remove("VSCODE_INJECTION");
+        }
         command.env("HOKAN_ACTIVE", "1");
         command.env("HOKAN_HOOK_OWNER_PID", "");
         command.env(

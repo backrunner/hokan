@@ -14,7 +14,7 @@ pub(crate) use model::AI_NO_AUTH_PROVIDER_SLUGS;
 pub(crate) use model::{AI_OAUTH_PROVIDER_SLUGS, AI_PROVIDER_SLUGS};
 pub use model::{
     AiAuth, AiConfig, CdEnterBehavior, Config, HistoryConfig, KeyBinding, KeysConfig,
-    LoggingConfig, UiConfig, UpdateConfig,
+    LoggingConfig, TitleMode, UiConfig, UpdateConfig,
 };
 pub use paths::ConfigPaths;
 pub use reload::{ConfigReload, ConfigWatcher};

@@ -9,6 +9,7 @@ mod title;
 use std::{
     collections::VecDeque,
     io::{self, IsTerminal, Write},
+    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         mpsc::{self, SyncSender},
@@ -27,6 +28,7 @@ use super::{
 use crate::diagnostics::DebugLog;
 
 pub use actor::OutputActor;
+pub use title::CwdSyncConfig;
 
 const MAX_PENDING_CHILD_BYTES: usize = 8 * 1024 * 1024;
 
@@ -117,13 +119,29 @@ impl OutputHandle {
     }
 
     pub fn configure_title(&self, shell: Option<String>) -> Result<(), OutputError> {
+        self.mailbox.push_control(ControlCommand::ConfigureTitle {
+            shell,
+            sync_process_comm: true,
+        })
+    }
+
+    pub fn command_title(&self, title: String) -> Result<(), OutputError> {
         self.mailbox
-            .push_control(ControlCommand::ConfigureTitle(shell))
+            .push_control(ControlCommand::CommandTitle(title))
     }
 
     pub fn foreground_title(&self, generation: u64, title: String) -> Result<(), OutputError> {
         self.mailbox
             .push_control(ControlCommand::ForegroundTitle { generation, title })
+    }
+
+    pub fn configure_cwd(&self, config: Option<CwdSyncConfig>) -> Result<(), OutputError> {
+        self.mailbox
+            .push_control(ControlCommand::ConfigureCwd(config))
+    }
+
+    pub fn sync_cwd(&self, cwd: PathBuf) -> Result<(), OutputError> {
+        self.mailbox.push_control(ControlCommand::SyncCwd(cwd))
     }
 
     pub fn child_output(&self, batch: ChildOutputBatch) -> Result<(), OutputError> {
@@ -300,11 +318,17 @@ impl OutputHandle {
 
 #[derive(Debug)]
 enum ControlCommand {
-    ConfigureTitle(Option<String>),
+    ConfigureTitle {
+        shell: Option<String>,
+        sync_process_comm: bool,
+    },
+    CommandTitle(String),
     ForegroundTitle {
         generation: u64,
         title: String,
     },
+    ConfigureCwd(Option<CwdSyncConfig>),
+    SyncCwd(PathBuf),
     ArmPromptGate(BoundaryId),
     ArmRenderGate(RenderGateRequest),
     ConfirmCursor(super::CellPos),

@@ -18,9 +18,9 @@ pub use guard::TerminalGuard;
 pub use input::{InputDecoder, InputEvent, InputKind};
 pub use model::{CursorRestore, ModelUpdate, ScreenRegionSnapshot, TerminalModel};
 pub use output::{
-    FrameRequest, OutputActor, OutputActorExit, OutputError, OutputHandle, OutputJoin,
-    OutputReport, OutputState, RenderGateRequest, SpawnedOutput, process_stdout_is_terminal,
-    spawn_stdout, spawn_with_writer, write_process_output,
+    CwdSyncConfig, FrameRequest, OutputActor, OutputActorExit, OutputError, OutputHandle,
+    OutputJoin, OutputReport, OutputState, RenderGateRequest, SpawnedOutput,
+    process_stdout_is_terminal, spawn_stdout, spawn_with_writer, write_process_output,
 };
 pub use render_boundary::{
     DecodedChildOutput, RenderBoundaryDecoder, RenderBoundaryEvent, SessionToken,

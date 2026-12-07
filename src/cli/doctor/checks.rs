@@ -464,6 +464,104 @@ pub(super) fn inspect_nerd_font(config: Option<&Config>) -> Check {
     }
 }
 
+/// Editor tab-title readiness for VS Code-family integrated terminals (Cursor,
+/// VS Code, Windsurf, VSCodium, ...), whose default `"${process}"` template
+/// reads the outer PTY executable (`hokan`) instead of Hokan's OSC 0 title.
+pub(super) fn inspect_editor_title(config: Option<&Config>) -> Check {
+    use crate::platform::editor::{inspect_editor_titles, running_in_vscode_family};
+
+    if config.is_some_and(|config| !config.ui.sync_title) {
+        return Check::new(
+            CheckLevel::NotApplicable,
+            "title sync is disabled (ui.sync_title = false)",
+        );
+    }
+    inspect_editor_title_reports(&inspect_editor_titles(), running_in_vscode_family())
+}
+
+pub(super) fn inspect_editor_title_reports(
+    reports: &[crate::platform::editor::EditorTitleReport],
+    in_vscode_family: bool,
+) -> Check {
+    use crate::platform::editor::EditorTitleStatus;
+
+    if reports.is_empty() {
+        if in_vscode_family {
+            return Check::new(
+                CheckLevel::Warn,
+                "running inside a VS Code-family terminal, but no editor User settings directory was found; set \"terminal.integrated.tabs.title\": \"${sequence}\" in editor settings",
+            );
+        }
+        return Check::new(
+            CheckLevel::NotApplicable,
+            "no Cursor / VS Code user settings directory detected",
+        );
+    }
+
+    let mut configured = Vec::new();
+    let mut needs_update = Vec::new();
+    let mut custom = Vec::new();
+    let mut unreadable = Vec::new();
+
+    for report in reports {
+        match &report.status {
+            EditorTitleStatus::Configured(_) => configured.push(report.editor.name),
+            EditorTitleStatus::DefaultProcess => needs_update.push(report.editor.name),
+            EditorTitleStatus::Custom(value) => {
+                custom.push(format!("{}={value:?}", report.editor.name));
+            }
+            EditorTitleStatus::Unreadable(error) => {
+                unreadable.push(format!("{} ({error})", report.editor.name));
+            }
+        }
+    }
+
+    if !needs_update.is_empty() || !unreadable.is_empty() {
+        let mut parts = Vec::new();
+        if !needs_update.is_empty() {
+            let verb = if needs_update.len() == 1 {
+                "uses"
+            } else {
+                "use"
+            };
+            parts.push(format!(
+                "{} still {verb} ${{process}} (tabs show hokan); run `hokan install` or set \"terminal.integrated.tabs.title\": \"${{sequence}}\"",
+                needs_update.join(", ")
+            ));
+        }
+        if !unreadable.is_empty() {
+            parts.push(format!("unreadable: {}", unreadable.join("; ")));
+        }
+        if !configured.is_empty() {
+            parts.push(format!("configured: {}", configured.join(", ")));
+        }
+        if !custom.is_empty() {
+            parts.push(format!("custom: {}", custom.join(", ")));
+        }
+        return Check::new(CheckLevel::Warn, parts.join("; "));
+    }
+
+    if !custom.is_empty() && configured.is_empty() {
+        return Check::new(
+            CheckLevel::Ok,
+            format!(
+                "custom terminal.integrated.tabs.title preserved ({})",
+                custom.join(", ")
+            ),
+        );
+    }
+
+    let verb = if configured.len() == 1 { "uses" } else { "use" };
+    let mut detail = format!(
+        "{} {verb} ${{sequence}} for tab titles",
+        configured.join(", ")
+    );
+    if !custom.is_empty() {
+        detail.push_str(&format!("; custom: {}", custom.join(", ")));
+    }
+    Check::new(CheckLevel::Ok, detail)
+}
+
 pub(super) fn find_on_path(command: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     env::split_paths(&path)

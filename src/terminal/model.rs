@@ -30,6 +30,7 @@ pub struct ScreenRegionSnapshot {
 #[derive(Debug, Default)]
 struct EffectObserver {
     title_changed: bool,
+    cwd_changed: bool,
     unknown_screen_effect: bool,
     sync_mode_change: Option<bool>,
     mode_changes: Vec<InputModeChange>,
@@ -51,8 +52,24 @@ enum InputModeChange {
 // the child stream before TerminalModel::process sees it.
 impl vte::Perform for EffectObserver {
     fn osc_dispatch(&mut self, params: &[&[u8]], _: bool) {
-        if matches!(params.first(), Some(&b"0" | &b"1" | &b"2")) && params.len() >= 2 {
+        // Only non-empty OSC 0 / OSC 2 window titles claim title ownership.
+        // OSC 1 (legacy icon name) is ignored by xterm.js (Cursor / VS Code),
+        // and an empty title clears rather than providing a program title.
+        if matches!(params.first(), Some(&b"0" | &b"2"))
+            && params[1..]
+                .iter()
+                .any(|part| part.iter().any(|&byte| byte > 0x20 && byte != 0x7f))
+        {
             self.title_changed = true;
+        }
+        if (matches!(params.first(), Some(&b"7")) && params.len() >= 2 && !params[1].is_empty())
+            || (matches!(params.first(), Some(&b"633"))
+                && matches!(params.get(1), Some(&b"P"))
+                && params
+                    .get(2)
+                    .is_some_and(|property| property.starts_with(b"Cwd=")))
+        {
+            self.cwd_changed = true;
         }
     }
 
@@ -224,6 +241,10 @@ pub struct TerminalModel {
 impl TerminalModel {
     pub(crate) fn take_title_changed(&mut self) -> bool {
         std::mem::take(&mut self.observer.title_changed)
+    }
+
+    pub(crate) fn take_cwd_changed(&mut self) -> bool {
+        std::mem::take(&mut self.observer.cwd_changed)
     }
 
     #[must_use]

@@ -15,6 +15,7 @@ use crate::diagnostics::DebugLog;
 
 pub struct OutputActor<W: Write> {
     pub(super) title: super::title::TitleSync,
+    pub(super) cwd: super::title::CwdSync,
     pub(super) mailbox: Arc<OutputMailbox>,
     pub(super) guard: TerminalGuard<W>,
     pub(super) decoder: RenderBoundaryDecoder,
@@ -71,6 +72,7 @@ impl<W: Write> OutputActor<W> {
         let current_height = overlay_height.min(size.rows.saturating_sub(1)).max(1);
         Self {
             title: super::title::TitleSync::default(),
+            cwd: super::title::CwdSync::default(),
             mailbox: Arc::new(OutputMailbox::default()),
             guard,
             decoder: RenderBoundaryDecoder::new(token),
@@ -175,12 +177,22 @@ impl<W: Write> OutputActor<W> {
 
     pub(super) fn handle_control(&mut self, control: ControlCommand) -> Result<(), OutputError> {
         match control {
-            ControlCommand::ConfigureTitle(shell) => self.title.configure(shell),
+            ControlCommand::ConfigureTitle {
+                shell,
+                sync_process_comm,
+            } => self.title.configure(shell, sync_process_comm),
+            ControlCommand::CommandTitle(title) => {
+                if self.foreground {
+                    self.title.command_title(title);
+                }
+            }
             ControlCommand::ForegroundTitle { generation, title } => {
                 if self.foreground {
                     self.title.foreground_title(generation, title);
                 }
             }
+            ControlCommand::ConfigureCwd(config) => self.cwd.configure(config),
+            ControlCommand::SyncCwd(cwd) => self.cwd.update(cwd),
             ControlCommand::ArmPromptGate(boundary_id) => self.arm_prompt_gate(boundary_id)?,
             ControlCommand::ArmRenderGate(request) => self.arm_gate(request),
             ControlCommand::ConfirmCursor(position) => {
@@ -429,6 +441,9 @@ impl<W: Write> OutputActor<W> {
         let update = self.model.process(bytes)?;
         if self.model.take_title_changed() {
             self.title.child_title(self.foreground);
+        }
+        if self.model.take_cwd_changed() {
+            self.cwd.child_cwd();
         }
         if (scan.became_desynchronized || scan.opaque_control_seen) && !update.epoch_changed {
             self.model.invalidate()?;

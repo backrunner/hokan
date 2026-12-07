@@ -268,18 +268,35 @@ max_rows = 8
 max_width = 76
 nerd_fonts = true
 sync_title = true
+title_mode = "command" # default; or "process"
 ```
 
 Set `nerd_fonts = false` if icons render as empty squares.
 
 Hokan publishes terminal titles by default: the shell name at an idle prompt,
-and the foreground PTY process name while a program runs. Program-supplied OSC
-titles take priority during that command. Shells/themes that publish a title
-at startup keep ownership of their prompt titles. Set `sync_title = false` to
-leave all titles to your shell/theme; this setting reloads live.
+and a sanitized command summary (`title_mode = "command"`, e.g. `npm run dev`,
+`cargo test`, `python3 app.py`) while a command runs—stripping env assignments,
+URLs, credentials, and sensitive flags, and falling back to the active
+foreground process group member when needed. Set `title_mode = "process"` to
+publish only the foreground executable basename. Program-supplied OSC 0/2
+titles always take priority during that command, and shells/themes that publish
+a window title at startup keep ownership of their prompt titles. Set
+`sync_title = false` to leave all titles to your shell/theme; these settings
+reload live.
 
-Cursor/VS Code tabs must use the escape-sequence title instead of the outer
-process name. Add this to the editor's user settings JSON:
+Hokan also synchronizes the active working directory (`OSC 7` universally, and
+trusted `OSC 633;P;Cwd` inside VS Code / Cursor when bridging shell-integration
+injection) so tab folder descriptions and split-terminal CWD inheritance stay
+up to date, yielding automatically if your shell or theme emits its own CWD
+sequences.
+
+Cursor, VS Code, Windsurf, VSCodium, and other VS Code-family editors default
+to `"terminal.integrated.tabs.title": "${process}"`, which reads the outer PTY
+executable (`hokan`). `hokan install` automatically detects installed editors
+and safely updates default/unset configs to `"${sequence}"` while preserving
+JSONC comments and custom values (pass `--skip-editor-title` to opt out);
+`hokan doctor` checks and reports their status. To configure manually, add this
+to the editor's user settings JSON:
 
 ```json
 "terminal.integrated.tabs.title": "${sequence}"
