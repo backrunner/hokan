@@ -120,3 +120,106 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release edit "$RELEASE_TAG" --draft=false
+
+  update-homebrew-tap:
+    name: Update Homebrew tap
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate Formula/hokan.rb
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          DARWIN_ARM64_SHA="$(sha256sum "dist/hokan-${VERSION}-aarch64-apple-darwin.tar.gz" | awk '{print $1}')"
+          DARWIN_X64_SHA="$(sha256sum "dist/hokan-${VERSION}-x86_64-apple-darwin.tar.gz" | awk '{print $1}')"
+          LINUX_ARM64_SHA="$(sha256sum "dist/hokan-${VERSION}-aarch64-unknown-linux-gnu.tar.gz" | awk '{print $1}')"
+          LINUX_X64_SHA="$(sha256sum "dist/hokan-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" | awk '{print $1}')"
+          mkdir -p Formula
+          cat <<EOF > Formula/hokan.rb
+          # frozen_string_literal: true
+
+          class Hokan < Formula
+            desc "Shell-aware inline completion for real terminals"
+            homepage "https://github.com/backrunner/hokan"
+            version "${VERSION}"
+            license "BSD-3-Clause"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/backrunner/hokan/releases/download/${TAG}/hokan-${VERSION}-aarch64-apple-darwin.tar.gz"
+                sha256 "${DARWIN_ARM64_SHA}"
+              end
+
+              on_intel do
+                url "https://github.com/backrunner/hokan/releases/download/${TAG}/hokan-${VERSION}-x86_64-apple-darwin.tar.gz"
+                sha256 "${DARWIN_X64_SHA}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/backrunner/hokan/releases/download/${TAG}/hokan-${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "${LINUX_ARM64_SHA}"
+              end
+
+              on_intel do
+                url "https://github.com/backrunner/hokan/releases/download/${TAG}/hokan-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${LINUX_X64_SHA}"
+              end
+            end
+
+            def install
+              pkg_dir = Dir["hokan-*"].find { |path| File.directory?(path) }
+              if pkg_dir && File.exist?("#{pkg_dir}/bin/hokan")
+                bin.install "#{pkg_dir}/bin/hokan"
+                man_page = "#{pkg_dir}/share/man/man1/hokan.1"
+                man1.install man_page if File.exist?(man_page)
+              else
+                bin.install "bin/hokan"
+                man1.install "share/man/man1/hokan.1" if File.exist?("share/man/man1/hokan.1")
+              end
+            end
+
+            test do
+              assert_match "hokan #{version}", shell_output("#{bin}/hokan --version")
+            end
+          end
+          EOF
+      - uses: actions/upload-artifact@v7
+        with:
+          name: homebrew-formula
+          path: Formula/hokan.rb
+      - name: Push Formula/hokan.rb to personal Homebrew tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'backrunner/homebrew-tap' }}
+          TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning title=Homebrew tap push skipped::Set HOMEBREW_TAP_TOKEN secret (PAT with contents:write on ${TAP_REPO}) to auto-update Formula/hokan.rb."
+            exit 0
+          fi
+          VERSION="${TAG#v}"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
+          mkdir -p tap-repo/Formula
+          cp Formula/hokan.rb tap-repo/Formula/hokan.rb
+          cd tap-repo
+          if git diff --quiet -- Formula/hokan.rb && [ -z "$(git ls-files --others --exclude-standard Formula/hokan.rb)" ]; then
+            echo "Homebrew formula in ${TAP_REPO} is already up to date."
+            exit 0
+          fi
+          git config user.name "BackRunner"
+          git config user.email "dev@backrunner.top"
+          git config commit.gpgsign false
+          git add Formula/hokan.rb
+          git commit -m "chore(hokan): update formula to v${VERSION}"
+          git push origin HEAD
