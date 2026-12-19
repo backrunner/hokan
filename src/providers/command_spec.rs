@@ -27,11 +27,11 @@ impl CandidateProvider for CommandSpecProvider {
     }
 
     fn applies(&self, context: &CompletionContext) -> bool {
-        if !context
+        if context
             .parsed
             .command_range
             .as_ref()
-            .is_some_and(|range| context.buffer.cursor >= range.start)
+            .is_none_or(|range| context.buffer.cursor < range.start)
         {
             return false;
         }
@@ -47,11 +47,11 @@ impl CandidateProvider for CommandSpecProvider {
     }
 
     fn complete(&self, context: &CompletionContext) -> ProviderOutput {
-        if !context
+        if context
             .parsed
             .command_range
             .as_ref()
-            .is_some_and(|range| context.buffer.cursor >= range.start)
+            .is_none_or(|range| context.buffer.cursor < range.start)
         {
             return ProviderOutput::default();
         }
