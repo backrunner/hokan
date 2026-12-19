@@ -28,6 +28,7 @@
   --hk-border-strong: #424d60;
 }
 body, .sd-root, .sd-root[data-surface='reading'] { background: var(--sd-bg); }
+.sd-root { overflow-x: clip; }
 body { -webkit-font-smoothing: antialiased; }
 .sd-root[data-surface='reading']::after { display: none; }
 ::selection { background: var(--hk-selected); color: var(--sd-ink); }
@@ -63,9 +64,9 @@ button { cursor: pointer; }
 .sd-footer nav a:hover { transform: none; color: var(--sd-accent); }
 
 /* Documentation workspace: persistent navigation, a readable article, and a quiet outline. */
-.sd-doc-shell { max-width: 1480px; margin: 0 auto; padding: 0 32px 80px; grid-template-columns: 232px minmax(0, 1fr) 190px; gap: 48px; }
-.sd-sidebar { top: 72px; max-height: calc(100dvh - 72px); min-height: calc(100dvh - 72px); padding: 34px 20px 32px 0; border-right: 1px solid var(--sd-line); isolation: isolate; }
-.sd-sidebar::before { content: ''; position: absolute; inset-block: 0; right: 0; width: max(264px, calc((100vw - 1480px) / 2 + 264px)); background: var(--hk-sidebar); z-index: -1; }
+.sd-doc-shell { position: relative; isolation: isolate; max-width: 1480px; margin: 0 auto; padding: 0 32px 80px; grid-template-columns: 232px minmax(0, 1fr) 190px; gap: 48px; }
+.sd-doc-shell::before { content: ''; position: absolute; inset-block: 0; right: calc(100% - 264px); width: 100vw; background: var(--hk-sidebar); z-index: -1; pointer-events: none; }
+.sd-sidebar { top: 72px; max-height: calc(100dvh - 72px); min-height: calc(100dvh - 72px); padding: 34px 20px 32px 0; border-right: 1px solid var(--sd-line); background: transparent; }
 .hk-nav-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
 .hk-nav-group { margin-top: 24px; }
 .hk-nav-list > .hk-nav-group:first-child { margin-top: 0; }
@@ -154,8 +155,8 @@ button { cursor: pointer; }
 
 @media (max-width: 1208px) {
   .sd-doc-shell { grid-template-columns: 206px minmax(0, 1fr) 156px; gap: 28px; padding-inline: 24px; }
+  .sd-doc-shell::before { right: calc(100% - 230px); }
   .sd-sidebar { padding-right: 16px; }
-  .sd-sidebar::before { width: 230px; }
   .sd-topbar { padding-inline: 24px; gap: 16px; }
   .sd-brand.hk-brand { min-width: 190px; }
   .sd-topbar .sd-search-trigger { width: 196px; }
@@ -165,6 +166,7 @@ button { cursor: pointer; }
   .sd-topbar { height: 64px; min-height: 64px; padding-inline: 24px; gap: 8px; }
   .sd-brand.hk-brand { min-width: 0; }
   .sd-doc-shell { display: block; max-width: 808px; padding: 20px 24px 60px; }
+  .sd-doc-shell::before { display: none; }
   .sd-sidebar, .sd-toc { display: none; }
   .sd-doc { padding-top: 20px; }
   .sd-topbar-menu { top: 64px; padding: 18px 24px 28px; box-shadow: 0 16px 30px #10182812; border-bottom: 1px solid var(--sd-line); background: var(--sd-bg); backdrop-filter: none; }

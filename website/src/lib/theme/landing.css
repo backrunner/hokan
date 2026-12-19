@@ -1,5 +1,5 @@
 /* Product overview, installation, and working examples. */
-.hokan-landing { max-width: 1160px; margin: auto; padding-bottom: 16px; }
+.hokan-landing { max-width: 1224px; margin: auto; padding: 0 32px 16px; }
 .hokan-landing a { text-underline-offset: 4px; text-decoration-thickness: 1px; }
 .hokan-landing a:hover { color: var(--sd-accent); text-decoration: underline; }
 .hokan-landing code, .hokan-landing kbd { font-family: 'JetBrains Mono', monospace; font-size: .9em; }
@@ -19,7 +19,7 @@
 .install-heading { display: flex; justify-content: space-between; align-items: center; padding: 8px 18px 0; color: var(--sd-muted); font-size: 12px; }
 .install-heading button { padding: 6px 9px; min-height: 32px; border: 1px solid transparent; border-radius: 5px; background: none; color: var(--sd-ink); font: inherit; }
 .install-heading button:hover { background: var(--sd-panel); border-color: var(--sd-line); }
-.install-panel pre { font: 13px/1.85 'JetBrains Mono', monospace; white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px 18px 18px; margin: 0; }
+.install-panel pre { font: 13px/1.85 'JetBrains Mono', monospace; white-space: pre; overflow-x: auto; padding: 8px 18px 18px; margin: 0; }
 .install-panel pre code { font: inherit; }
 .install-note { color: var(--sd-muted); font-size: 14px; line-height: 1.75; margin: 16px 0 12px; max-width: 700px; }
 .install-note code { color: var(--sd-ink); }
@@ -73,6 +73,7 @@
 .beta-note a { color: var(--sd-accent); }
 
 @media (max-width: 1208px) {
+  .hokan-landing { padding-inline: 24px; }
   .home-section { grid-template-columns: 150px minmax(0, 1fr); gap: 24px; }
   .example-layout { grid-template-columns: minmax(0, 1fr) 210px; gap: 24px; }
   .intro-body { gap: 40px; }
@@ -87,6 +88,7 @@
   .manual-index a > span:last-child { grid-column: 2; grid-row: 1; }
 }
 @media (max-width: 640px) {
+  .hokan-landing { padding-inline: 20px; }
   .home-intro { padding: 32px 0; }
   .intro-meta { align-items: start; flex-direction: column; gap: 10px; font-size: 12px; }
   .release-label { margin-left: 10px; }

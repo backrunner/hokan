@@ -1,7 +1,7 @@
 import { defineConfig } from 'svedocs/config';
 import { hokanOgTemplate } from './og-template.ts';
 
-// svedocs 0.2 uses root-relative routes; deploy this site at an origin root.
+// Deploy this site at an origin root.
 const siteUrl = new URL(process.env.SITE_URL || 'https://hokan.pwp.sh');
 if (siteUrl.pathname !== '/' || siteUrl.search || siteUrl.hash || !['http:', 'https:'].includes(siteUrl.protocol)) {
   throw new Error('SITE_URL must be an HTTP(S) origin, without a subpath, query, or fragment.');
