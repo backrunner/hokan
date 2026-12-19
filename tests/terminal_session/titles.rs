@@ -2,11 +2,24 @@ use super::*;
 
 #[test]
 fn real_session_title_tracks_foreground_and_returns_to_shell() {
+    use std::os::unix::fs::PermissionsExt;
+
     for shell in ["zsh", "bash", "fish"] {
         if !command_exists(shell) {
             continue;
         }
         let (home, work) = fixture_directories();
+        let bin_dir = work.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("bin dir");
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let stub = bin_dir.join("sleep");
+        fs::write(
+            &stub,
+            "#!/bin/sh\nprintf 'SLEEP_READY\\n'\nPATH=\"$HOKAN_ORIG_PATH\" exec sleep \"$@\"\n",
+        )
+        .expect("stub sleep");
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+        let path_env = format!("{}:{orig_path}", bin_dir.display());
         fs::write(home.path().join(".bashrc"), "PS1='HK> '\n").expect("bash fixture");
         fs::create_dir_all(home.path().join(".config/fish")).expect("fish directory");
         fs::write(
@@ -17,12 +30,18 @@ fn real_session_title_tracks_foreground_and_returns_to_shell() {
         let mut command = CommandBuilder::new(hokan_test_bin());
         command.args(["--shell", shell]);
         configure_command(&mut command, &home, &work);
+        command.env("HOKAN_ORIG_PATH", &orig_path);
+        command.env("PATH", path_env);
         let mut terminal = TerminalSession::spawn_command(home, work, command, 2);
         terminal.wait_for_screen("HK> ");
         terminal.wait_for_sync_replies(1);
         let start = terminal.transcript.len();
         terminal.write(b"sleep 30\r");
         terminal.wait_for_bytes_since(start, b"\x1b]0;sleep\x07");
+        // Wait until the child has completed execve with default SIGINT
+        // handling; sending Ctrl-C right after tcsetpgrp can be swallowed by
+        // the shell's pre-exec signal handler and leave `sleep 30` running.
+        terminal.wait_for_bytes_since(start, b"SLEEP_READY");
         let start = terminal.transcript.len();
         terminal.write(b"\x03");
         terminal.wait_for_bytes_since(start, format!("\x1b]0;{shell}\x07").as_bytes());
@@ -149,7 +168,7 @@ fn real_session_title_publishes_sanitized_command_summary_across_shells() {
         let bin_dir = work.path().join("bin");
         fs::create_dir_all(&bin_dir).expect("bin dir");
         let stub = bin_dir.join("npm");
-        fs::write(&stub, "#!/bin/sh\nsleep 30\n").expect("stub npm");
+        fs::write(&stub, "#!/bin/sh\nprintf 'NPM_READY\\n'\nexec sleep 30\n").expect("stub npm");
         fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod stub");
 
         let path_env = format!(
@@ -175,6 +194,9 @@ fn real_session_title_publishes_sanitized_command_summary_across_shells() {
         let start = terminal.transcript.len();
         terminal.write(b"API_KEY=sk-secret1234567890 npm run dev --token=topsecret\r");
         terminal.wait_for_bytes_since(start, b"\x1b]0;npm run dev\x07");
+        // Wait until the stub has completed execve with default SIGINT
+        // handling before interrupting it with Ctrl-C.
+        terminal.wait_for_bytes_since(start, b"NPM_READY");
         for osc_title in extract_osc0_titles(&terminal.transcript[start..]) {
             assert!(
                 !osc_title.contains("sk-secret") && !osc_title.contains("topsecret"),
