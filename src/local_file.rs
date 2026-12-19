@@ -86,6 +86,15 @@ pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 pub(crate) fn private_directory(path: &Path) -> std::io::Result<()> {
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "private directory path must not contain `..`",
+        ));
+    }
     // A trailing slash or /. makes the link an intermediate component, so
     // O_NOFOLLOW alone would still let chmod act on the linked directory.
     let path = path.components().collect::<PathBuf>();
@@ -135,5 +144,13 @@ mod tests {
         fs::write(&text, "1234").expect("write text");
         assert_eq!(read_regular_text(&text, 4).expect("4 bytes"), "1234");
         assert!(read_regular_text(&text, 3).is_err());
+    }
+
+    #[test]
+    fn private_directory_rejects_parent_dir_traversal() {
+        let directory = tempfile::tempdir().expect("directory");
+        let traversal = directory.path().join("child/../escaped");
+        let err = private_directory(&traversal).expect_err(".. must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

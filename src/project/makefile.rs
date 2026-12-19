@@ -233,8 +233,8 @@ fn rule_name(line: &str, kind: ManifestKind) -> Option<&str> {
     }
     let after = rest[end..].trim_start();
     let after = after.strip_prefix(':')?;
-    // `VAR := value` is an assignment, not a rule.
-    if after.starts_with('=') {
+    // `VAR := value`, `VAR ::= value`, and `VAR :::= value` are assignments, not rules.
+    if after.trim_start_matches(':').starts_with('=') {
         return None;
     }
     Some(name)
@@ -379,5 +379,15 @@ test filter='':
             .map(|target| target.name.as_str())
             .collect();
         assert_eq!(names, ["build", "test"]);
+    }
+
+    #[test]
+    fn gnu_posix_and_immediate_assignments_are_not_rules() {
+        let targets = parse_targets(
+            "CC ::= gcc\nFLAGS :::= -O2\nbuild:\n\t@true\n",
+            ManifestKind::Makefile,
+        );
+        let names: Vec<&str> = targets.iter().map(|target| target.name.as_str()).collect();
+        assert_eq!(names, ["build"]);
     }
 }

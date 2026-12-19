@@ -1097,7 +1097,7 @@ fn discover_environment_modules(program: &Path) -> CommandHelp {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum ModuleOrigin {
     Stdlib,
     Site,
@@ -1223,6 +1223,12 @@ impl ModuleScanner {
         if !root.is_dir() {
             return;
         }
+        let mut visited_dirs = std::collections::HashSet::new();
+        #[cfg(unix)]
+        if let Ok(meta) = fs::metadata(root) {
+            use std::os::unix::fs::MetadataExt;
+            visited_dirs.insert((meta.dev(), meta.ino()));
+        }
         let mut stack = vec![(root.to_owned(), String::new(), 0_usize)];
         while let Some((directory, prefix, depth)) = stack.pop() {
             if self.exhausted() {
@@ -1231,10 +1237,14 @@ impl ModuleScanner {
             let Ok(entries) = fs::read_dir(&directory) else {
                 continue;
             };
-            let mut entries: Vec<_> = entries.flatten().collect();
+            let remaining = self.entry_limit.saturating_sub(self.visited_entries);
+            let mut entries: Vec<_> = entries
+                .flatten()
+                .take(remaining.saturating_add(1))
+                .collect();
             entries.sort_by_key(fs::DirEntry::file_name);
             for entry in entries {
-                if self.started.elapsed() >= self.budget {
+                if self.exhausted() {
                     break;
                 }
                 self.visited_entries += 1;
@@ -1252,9 +1262,24 @@ impl ModuleScanner {
                 if file_type.is_dir() || followed.as_ref().is_some_and(fs::Metadata::is_dir) {
                     if depth >= MODULE_DEPTH_LIMIT
                         || name == "__pycache__"
+                        || (origin == ModuleOrigin::Project
+                            && matches!(name.as_str(), "node_modules" | "target"))
                         || !valid_module_component(&name)
                     {
                         continue;
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let meta = followed
+                            .as_ref()
+                            .cloned()
+                            .or_else(|| fs::metadata(&path).ok());
+                        if let Some(meta) = meta
+                            && !visited_dirs.insert((meta.dev(), meta.ino()))
+                        {
+                            continue;
+                        }
                     }
                     let module = dotted_name(&prefix, &name);
                     if path.join("__main__.py").is_file() {

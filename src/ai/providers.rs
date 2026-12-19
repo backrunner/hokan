@@ -152,7 +152,7 @@ const REGISTRY: [ProviderSpec; 36] = [
         default_models: GEMINI_MODELS,
         env_hint: "",
         env_aliases: &[],
-        supports_model_listing: true,
+        supports_model_listing: false,
     },
     ProviderSpec {
         slug: "gemini",

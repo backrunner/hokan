@@ -132,6 +132,7 @@ fn jwt_account_id(token: &str) -> Option<String> {
                 .get("chatgpt_account_id")
         })
         .and_then(|value| value.as_str())
+        .filter(|value| crate::config::validate_account_id(value).is_ok())
         .map(str::to_owned)
 }
 
@@ -144,8 +145,29 @@ struct CodexUserCodeRequest<'a> {
 struct CodexUserCodeResponse {
     user_code: String,
     device_auth_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_u64")]
     interval: Option<u64>,
+}
+
+fn deserialize_optional_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrU64 {
+        Number(u64),
+        String(String),
+    }
+    match Option::<StringOrU64>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(StringOrU64::Number(value)) => Ok(Some(value)),
+        Some(StringOrU64::String(value)) => value
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
 }
 
 #[derive(Serialize)]
@@ -301,5 +323,17 @@ mod tests {
             jwt_account_id(&unsigned_jwt(serde_json::json!({"sub": "x"}))),
             None
         );
+        assert_eq!(
+            jwt_account_id(&unsigned_jwt(
+                serde_json::json!({"chatgpt_account_id": "bad\r\nheader"})
+            )),
+            None
+        );
+
+        let string_interval: CodexUserCodeResponse = serde_json::from_str(
+            r#"{"user_code":"ABCD-1234","device_auth_id":"id-1","interval":"5"}"#,
+        )
+        .expect("string interval should parse");
+        assert_eq!(string_interval.interval, Some(5));
     }
 }

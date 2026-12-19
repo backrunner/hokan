@@ -51,6 +51,8 @@ jobs:
 
   current-stable:
     runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable

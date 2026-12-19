@@ -246,26 +246,34 @@ impl OverlaySurfaceRenderer {
             }
         };
 
+        let inner_right = x + 1 + inner as u16;
         let mut cursor_x = x + 1;
-        buffer.set_stringn(cursor_x, y, " ", SIDE_PAD, row_style);
-        cursor_x += SIDE_PAD as u16;
+        let mut write_clipped = |col: u16, text: &str, max_w: usize, style| {
+            let remaining = usize::from(inner_right.saturating_sub(col));
+            let width_limit = max_w.min(remaining);
+            if width_limit > 0 {
+                buffer.set_stringn(col, y, text, width_limit, style);
+            }
+        };
+
+        write_clipped(cursor_x, " ", SIDE_PAD, row_style);
+        cursor_x = cursor_x.saturating_add(SIDE_PAD as u16);
         let (marker, marker_style) = if selected {
             ("▶", self.theme.marker)
         } else {
             (" ", row_style)
         };
-        buffer.set_stringn(cursor_x, y, marker, MARKER_WIDTH, marker_style);
-        cursor_x += MARKER_WIDTH as u16 + 1;
+        write_clipped(cursor_x, marker, MARKER_WIDTH, marker_style);
+        cursor_x = cursor_x.saturating_add(MARKER_WIDTH as u16 + 1);
         if let Some(risk_marker) = row.risk.marker() {
-            buffer.set_stringn(
+            write_clipped(
                 cursor_x,
-                y,
                 risk_marker,
                 RISK_SLOT - 1,
                 self.theme.risk(row.risk),
             );
         }
-        cursor_x += RISK_SLOT as u16;
+        cursor_x = cursor_x.saturating_add(RISK_SLOT as u16);
         if self.icons {
             let glyph = row.icon.unwrap_or(FALLBACK_GLYPH);
             let icon_style = if selected {
@@ -273,41 +281,42 @@ impl OverlaySurfaceRenderer {
             } else {
                 self.theme.icon
             };
-            buffer.set_stringn(cursor_x, y, glyph, ICON_SECTION, icon_style);
-            cursor_x += ICON_SECTION as u16;
+            write_clipped(cursor_x, glyph, ICON_SECTION, icon_style);
+            cursor_x = cursor_x.saturating_add(ICON_SECTION as u16);
         }
 
-        let primary = truncate_to_width(row.primary.as_str(), primary_w);
-        let primary_style = if row.danger {
-            self.theme.danger
-        } else if selected {
-            self.theme.selected.add_modifier(Modifier::BOLD)
-        } else {
-            self.theme.normal
-        };
-        let highlight = view.highlight.as_ref().map_or("", SanitizedText::as_str);
-        let matched = common_prefix_len(&primary, highlight);
-        if matched > 0 {
-            let (head, tail) = primary.split_at(matched);
-            let head_w = UnicodeWidthStr::width(head);
-            buffer.set_stringn(cursor_x, y, head, primary_w, self.theme.prefix);
-            buffer.set_stringn(
-                cursor_x + head_w as u16,
-                y,
-                tail,
-                primary_w.saturating_sub(head_w),
-                primary_style,
-            );
-        } else {
-            buffer.set_stringn(cursor_x, y, primary.as_str(), primary_w, primary_style);
+        if primary_w > 0 && cursor_x < inner_right {
+            let primary = truncate_to_width(row.primary.as_str(), primary_w);
+            let primary_style = if row.danger {
+                self.theme.danger
+            } else if selected {
+                self.theme.selected.add_modifier(Modifier::BOLD)
+            } else {
+                self.theme.normal
+            };
+            let highlight = view.highlight.as_ref().map_or("", SanitizedText::as_str);
+            let matched = common_prefix_len(&primary, highlight);
+            if matched > 0 {
+                let (head, tail) = primary.split_at(matched);
+                let head_w = UnicodeWidthStr::width(head);
+                write_clipped(cursor_x, head, primary_w, self.theme.prefix);
+                write_clipped(
+                    cursor_x.saturating_add(head_w as u16),
+                    tail,
+                    primary_w.saturating_sub(head_w),
+                    primary_style,
+                );
+            } else {
+                write_clipped(cursor_x, primary.as_str(), primary_w, primary_style);
+            }
         }
 
         if description_w > 0 {
             let description_x = x + 1 + (left_w + primary_w + GAP) as u16;
-            buffer.set_stringn(
+            let truncated_desc = truncate_to_width(&description, description_w);
+            write_clipped(
                 description_x,
-                y,
-                truncate_to_width(&description, description_w),
+                truncated_desc.as_str(),
                 description_w,
                 if row.danger {
                     self.theme.danger
@@ -317,14 +326,18 @@ impl OverlaySurfaceRenderer {
             );
         }
 
-        let tag_x = x + (width - 1 - SIDE_PAD - tag_w) as u16;
-        buffer.set_stringn(
-            tag_x,
-            y,
-            tag.as_str(),
-            tag_w,
-            self.theme.tag(row.kind.as_str()),
-        );
+        if tag_w > 0
+            && inner >= SIDE_PAD + tag_w
+            && let Some(tag_x) = inner_right.checked_sub((SIDE_PAD + tag_w) as u16)
+            && tag_x > x
+        {
+            write_clipped(
+                tag_x,
+                tag.as_str(),
+                tag_w,
+                self.theme.tag(row.kind.as_str()),
+            );
+        }
     }
 
     /// Source tag text and its display width: a Nerd Font glyph when icons

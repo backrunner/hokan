@@ -28,13 +28,10 @@ use wizard::run_with_io_tty;
 pub fn run(command: AiCommand) -> crate::Result<()> {
     match command {
         AiCommand::Setup => {
-            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-                return Err(crate::Error::Config(
-                    "`hokan ai setup` 是交互式向导，需要在终端中运行；脚本化配置请使用 \
-                     `hokan config ai --enable --endpoint <URL> --model <名称> --api-key-stdin`"
-                        .into(),
-                ));
-            }
+            require_terminal_stdio(
+                std::io::stdin().is_terminal(),
+                std::io::stdout().is_terminal(),
+            )?;
             let paths = ConfigPaths::discover()?;
             let mut input = std::io::stdin().lock();
             let mut output = std::io::stdout().lock();
@@ -42,6 +39,17 @@ pub fn run(command: AiCommand) -> crate::Result<()> {
             run_with_io_tty(&mut input, &mut output, &mut err, &paths, production_deps())
         }
     }
+}
+
+fn require_terminal_stdio(stdin_is_tty: bool, stdout_is_tty: bool) -> crate::Result<()> {
+    if !stdin_is_tty || !stdout_is_tty {
+        return Err(crate::Error::Config(
+            "`hokan ai setup` 是交互式向导，需要在终端中运行；脚本化配置请使用 \
+             `hokan config ai --enable --endpoint <URL> --model <名称> --api-key-stdin`"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// 测试注入点：OAuth 流程、模型列表、连接测试与环境变量全部可替换，

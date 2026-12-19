@@ -146,7 +146,12 @@ impl TerminalSession {
             .arg("install")
             .arg("--rc-file")
             .arg(&rc_path)
+            .arg("--skip-font")
+            .arg("--skip-editor-title")
             .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_STATE_HOME", home.path().join(".local/state"))
+            .env_remove("HOKAN_STATE_DIR")
             .env_remove("HOKAN_ACTIVE")
             .env_remove("HOKAN_BIN")
             .output()
@@ -330,7 +335,11 @@ impl TerminalSession {
             child,
             chunks,
             reader: Some(reader),
-            terminal: vt100::Parser::new(24, 80, scrollback),
+            terminal: vt100::Parser::new(
+                std::num::NonZeroU16::new(24).expect("non-zero rows"),
+                std::num::NonZeroU16::new(80).expect("non-zero cols"),
+                scrollback,
+            ),
             rows: 24,
             cols: 80,
             transcript: Vec::new(),

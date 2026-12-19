@@ -13,7 +13,6 @@ use std::{
 };
 
 use ed25519_dalek::{Signer, SigningKey};
-use sha2::{Digest, Sha256};
 
 use super::api;
 
@@ -222,10 +221,7 @@ pub(crate) fn sign_checksums(checksums: &[u8]) -> Vec<u8> {
 /// Serves a full release download: the archive, SHA256SUMS, and its detached
 /// Ed25519 signature.
 pub(crate) fn serve_release(version: &str, archive: Vec<u8>) -> (String, thread::JoinHandle<()>) {
-    let sums = sha256sums_for(&[(
-        &format!("{:x}", Sha256::digest(&archive)),
-        &archive_asset(version),
-    )]);
+    let sums = sha256sums_for(&[(&crate::sha256_hex(&archive), &archive_asset(version))]);
     serve_release_with(version, archive, sums.into_bytes())
 }
 

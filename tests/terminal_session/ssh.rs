@@ -108,6 +108,7 @@ finally:
         shell_quote(&fixture),
     );
     let command_start = terminal.transcript.len();
+    let cpr_before = terminal.cpr_replies;
     terminal.write(format!("{command}\r").as_bytes());
     terminal.wait_for_bytes_since(command_start, b"SSH_READY");
     terminal.wait_for_bytes_since(command_start, b"SSH_CPR_OK");
@@ -122,12 +123,13 @@ finally:
         format!("SSH_INPUT={expected_hex}").as_bytes(),
     );
     terminal.wait_for_bytes_since(command_start, b"SSH_CTRL_C_READY");
+    let after_ctrl_c = terminal.transcript.len();
     terminal.write(b"\x03");
     terminal.wait_for_bytes_since(command_start, b"SSH_CTRL_C_OK");
-    terminal.wait_for_screen("HK> ");
+    terminal.wait_for_bytes_since(after_ctrl_c, b"HK> ");
     terminal.settle(Duration::from_millis(300));
     assert!(
-        terminal.cpr_replies >= 1,
+        terminal.cpr_replies > cpr_before,
         "the outer terminal did not answer the remote CPR query"
     );
 

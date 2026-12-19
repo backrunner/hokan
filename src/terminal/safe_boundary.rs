@@ -72,6 +72,12 @@ impl SafeBoundaryScanner {
         self.sequence_bytes = 0;
     }
 
+    pub fn reset_if_desynchronized(&mut self) {
+        if self.is_desynchronized() {
+            self.reset_at_trusted_boundary();
+        }
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) -> BoundaryScan {
         let was_desynchronized = self.is_desynchronized();
         let mut opaque_control_seen = false;

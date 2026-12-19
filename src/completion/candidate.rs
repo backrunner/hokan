@@ -318,6 +318,7 @@ pub fn activate_candidate(
                 CursorPlacement::Offset(offset) => edit.range.start + offset,
             };
             if cursor > text.len()
+                || text.len() > crate::shell::EDIT_MAX_BYTES
                 || !text.is_char_boundary(cursor)
                 || text.chars().any(char::is_control)
             {

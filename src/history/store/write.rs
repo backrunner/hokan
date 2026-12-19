@@ -217,6 +217,12 @@ impl HistoryStore {
         }
         let removed = report.events.len().saturating_sub(keep);
         if removed > 0 {
+            report.events.sort_by(|left, right| {
+                left.timestamp_ms
+                    .cmp(&right.timestamp_ms)
+                    .then_with(|| left.event_id.cmp(&right.event_id))
+                    .then_with(|| left.command.cmp(&right.command))
+            });
             report.events.drain(..removed);
         }
         let retained = report.events.len();

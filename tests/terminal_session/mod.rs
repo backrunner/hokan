@@ -301,6 +301,10 @@ fn configure_command(command: &mut CommandBuilder, home: &TempDir, work: &TempDi
     command.env_remove("HOKAN_ACTIVE");
     command.env_remove("HOKAN_AUTO_START");
     command.env_remove("HOKAN_BIN");
+    command.env_remove("HOKAN_STATE_DIR");
+    command.env_remove("TERM_PROGRAM");
+    command.env_remove("VSCODE_INJECTION");
+    command.env_remove("VSCODE_NONCE");
     command.env_remove("ZSH_EXECUTION_STRING");
     // Keep fixtures hermetic: an exported outer ZDOTDIR would make the inner
     // shell resolve the user's real rc files instead of the fixture HOME.

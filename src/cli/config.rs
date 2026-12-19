@@ -7,7 +7,7 @@ use super::ConfigCommand;
 use crate::config::{Config, ConfigPaths};
 
 const API_KEY_MAX_BYTES: u64 = 8 * 1024;
-const API_KEY_STDIN_MAX_BYTES: u64 = API_KEY_MAX_BYTES + 2;
+const API_KEY_STDIN_MAX_BYTES: u64 = API_KEY_MAX_BYTES + 3;
 
 pub fn run(output: &mut dyn Write, command: ConfigCommand) -> crate::Result<()> {
     let paths = ConfigPaths::discover()?;
@@ -59,6 +59,13 @@ fn run_with_io(
                 .then(|| Config::lock_edit(&paths.config_file))
                 .transpose()?;
             let mut config = Config::load(&paths.config_file)?;
+            if config.ai.auth == crate::config::AiAuth::OAuth
+                && (api_key_env.is_some() || key.is_some())
+            {
+                return Err(crate::Error::Config(
+                    "当前 AI 配置使用 OAuth 认证，不能通过 --api-key-stdin 或 --api-key-env 写入 API key；请运行 `hokan ai setup` 切换认证方式".into(),
+                ));
+            }
             if enable {
                 config.ai.enabled = true;
             }
@@ -149,8 +156,15 @@ fn write_ai_status(
             &config.ai.model
         }
     )?;
-    if let Some(path) = credential_path {
+    if config.ai.auth == crate::config::AiAuth::OAuth {
+        let path = credential_path
+            .as_deref()
+            .unwrap_or(paths.credentials_file.as_path());
+        writeln!(output, "api key source: oauth:{}", path.display())?;
+    } else if let Some(path) = credential_path {
         writeln!(output, "api key source: file:{}", path.display())?;
+    } else if crate::config::AI_NO_AUTH_PROVIDER_SLUGS.contains(&config.ai.provider.trim()) {
+        writeln!(output, "api key source: none")?;
     } else {
         writeln!(output, "api key source: env:{}", config.ai.api_key_env)?;
     }
@@ -181,9 +195,12 @@ fn read_api_key(input: &mut dyn Read) -> crate::Result<zeroize::Zeroizing<String
     input
         .take(API_KEY_STDIN_MAX_BYTES)
         .read_to_end(&mut bytes)?;
-    // Strip the line ending first so a maximum-length key is accepted with
-    // either LF or CRLF; only the key bytes count against the limit.
-    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+    // Strip at most one trailing line ending (CRLF or LF) so a maximum-length
+    // key is accepted while trailing blank lines or oversized inputs are not.
+    if bytes.ends_with(b"\r\n") {
+        let len = bytes.len() - 2;
+        bytes.truncate(len);
+    } else if bytes.ends_with(b"\n") {
         bytes.pop();
     }
     if bytes.len() as u64 > API_KEY_MAX_BYTES {
@@ -358,5 +375,38 @@ mod tests {
         let mut input = vec![b'a'; API_KEY_MAX_BYTES as usize + 1];
         input.extend_from_slice(b"\n");
         read_api_key(&mut &input[..]).expect_err("over-limit key must be rejected");
+
+        let mut input = vec![b'a'; API_KEY_MAX_BYTES as usize + 1];
+        input.extend_from_slice(b"\r\n");
+        read_api_key(&mut &input[..]).expect_err("over-limit key with CRLF must be rejected");
+
+        let mut input = vec![b'a'; API_KEY_MAX_BYTES as usize];
+        input.extend_from_slice(b"\n\n");
+        read_api_key(&mut &input[..]).expect_err("extra blank line must not be silently stripped");
+    }
+
+    #[test]
+    fn oauth_config_rejects_api_key_cli_flags() {
+        let directory = tempfile::tempdir().expect("directory");
+        let paths = paths(&directory);
+        let mut config = Config::default();
+        config.ai.enabled = true;
+        config.ai.provider = "openai-oauth".into();
+        config.ai.auth = crate::config::AiAuth::OAuth;
+        config.ai.endpoint = "https://chatgpt.com/backend-api/codex".into();
+        config.ai.model = "gpt-5.4".into();
+        config.write_atomic(&paths.config_file).expect("write");
+
+        let command = ConfigCommand::Ai {
+            enable: false,
+            disable: false,
+            endpoint: None,
+            model: None,
+            api_key_env: None,
+            api_key_stdin: true,
+        };
+        let err = run_with_io(&mut Vec::new(), &mut &b"sk-test\n"[..], command, &paths)
+            .expect_err("oauth config must reject --api-key-stdin");
+        assert!(err.to_string().contains("OAuth"));
     }
 }

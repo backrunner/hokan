@@ -50,14 +50,30 @@ pub(super) fn open_lock(path: &Path) -> io::Result<fs::File> {
 }
 
 pub(super) fn private_directory(path: &Path) -> io::Result<fs::File> {
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "private directory path must not contain `..`",
+        ));
+    }
+    let normalized = path.components().collect::<std::path::PathBuf>();
+    if normalized == Path::new("/") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the filesystem root cannot be used as a private directory",
+        ));
+    }
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(path)?;
+        .create(&normalized)?;
     let directory = fs::OpenOptions::new()
         .read(true)
         .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
-        .open(path)?;
+        .open(&normalized)?;
     let metadata = directory.metadata()?;
     if metadata.uid() != nix::unistd::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
         return Err(denied());

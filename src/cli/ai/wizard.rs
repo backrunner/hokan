@@ -428,19 +428,28 @@ impl SecretEchoGuard {
         let tty = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open("/dev/tty")?;
+            .open("/dev/tty")
+            .or_else(|_| {
+                nix::unistd::dup(std::io::stdin())
+                    .map(std::fs::File::from)
+                    .map_err(std::io::Error::other)
+            })?;
         Self::for_tty(tty)
     }
 
     fn for_tty(tty: std::fs::File) -> std::io::Result<Self> {
-        use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+        use nix::sys::termios::{
+            LocalFlags, SetArg, SpecialCharacterIndices, tcgetattr, tcsetattr,
+        };
 
         let signals = SecretSignalGuard::block()?;
         let original = tcgetattr(&tty).map_err(std::io::Error::other)?;
         let mut hidden = original.clone();
         hidden
             .local_flags
-            .remove(LocalFlags::ECHO | LocalFlags::ECHONL);
+            .remove(LocalFlags::ECHO | LocalFlags::ECHONL | LocalFlags::ICANON | LocalFlags::ISIG);
+        hidden.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
+        hidden.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
         tcsetattr(&tty, SetArg::TCSANOW, &hidden).map_err(std::io::Error::other)?;
         Ok(Self {
             tty,
@@ -457,6 +466,51 @@ impl Drop for SecretEchoGuard {
 
         let _ = tcsetattr(&self.tty, SetArg::TCSANOW, &self.original);
     }
+}
+
+#[cfg(unix)]
+fn read_secret_tty_line(input: &mut dyn BufRead) -> std::io::Result<Option<String>> {
+    const MAX_SECRET_BYTES: usize = 16 * 1024;
+    let mut bytes = Zeroizing::new(Vec::new());
+    let mut byte = [0_u8; 1];
+    loop {
+        match input.read(&mut byte) {
+            Ok(0) => {
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            Ok(_) => match byte[0] {
+                0x03 => return Ok(None),
+                0x04 => {
+                    if bytes.is_empty() {
+                        return Ok(None);
+                    }
+                    break;
+                }
+                b'\r' | b'\n' => break,
+                0x7f | 0x08 => {
+                    while let Some(last) = bytes.pop() {
+                        if (last & 0xc0) != 0x80 {
+                            break;
+                        }
+                    }
+                }
+                0x15 => bytes.clear(),
+                other => {
+                    if bytes.len() < MAX_SECRET_BYTES {
+                        bytes.push(other);
+                    }
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    String::from_utf8(std::mem::take(&mut *bytes))
+        .map(Some)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "密钥输入不是有效 UTF-8"))
 }
 
 impl Wizard<'_> {
@@ -549,18 +603,28 @@ impl Wizard<'_> {
     }
 
     /// 读取密钥原文（只去掉行尾换行，不做 trim）；真实 Unix TTY 会在读取
-    /// 期间关闭回显，并在所有退出路径恢复；q 与 EOF 同样退出。
+    /// 期间关闭回显与规范模式以安全响应 Ctrl+C/Ctrl+D，并在所有退出路径恢复；
+    /// q 与 EOF 同样退出。
     fn prompt_secret(&mut self, prompt: &str) -> crate::Result<Option<String>> {
         let rendered = self.theme.paint(Tone::Prompt, prompt);
         write!(self.output, "{rendered}")?;
         self.output.flush()?;
+        #[cfg(unix)]
+        if self.tty {
+            let echo_guard = SecretEchoGuard::disable()?;
+            let result = read_secret_tty_line(self.input);
+            drop(echo_guard);
+            writeln!(self.output)?;
+            let Some(line) = result? else {
+                return Ok(None);
+            };
+            if line.eq_ignore_ascii_case("q") {
+                return Ok(None);
+            }
+            return Ok(Some(line));
+        }
         let mut line = String::new();
-        #[cfg(unix)]
-        let echo_guard = self.tty.then(SecretEchoGuard::disable).transpose()?;
-        let read = self.input.read_line(&mut line);
-        #[cfg(unix)]
-        drop(echo_guard);
-        let read = read?;
+        let read = self.input.read_line(&mut line)?;
         if self.tty {
             writeln!(self.output)?;
         }

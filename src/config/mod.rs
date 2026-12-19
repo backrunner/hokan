@@ -8,7 +8,9 @@ pub use credentials::{
     credential_available, delete_credential, load_api_key, read_credential,
     resolve_credential_path, write_api_key, write_credential,
 };
-pub(crate) use credentials::{replace_oauth_if_current, same_oauth_tokens, validate_secret};
+pub(crate) use credentials::{
+    replace_oauth_if_current, same_oauth_tokens, validate_account_id, validate_secret,
+};
 pub(crate) use model::AI_NO_AUTH_PROVIDER_SLUGS;
 #[cfg(test)]
 pub(crate) use model::{AI_OAUTH_PROVIDER_SLUGS, AI_PROVIDER_SLUGS};

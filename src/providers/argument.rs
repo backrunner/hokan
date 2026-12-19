@@ -725,7 +725,8 @@ fn attached_short_flags(command: &str) -> &'static [&'static str] {
     }
     match command {
         "cp" | "mv" => &["-t", "-S"],
-        "git" | "make" => &["-C"],
+        "git" => &["-C"],
+        "make" => &["-C", "-j"],
         "pnpm" => &["-C", "-F"],
         "npm" => &["-w"],
         "just" => &["-d", "-f"],
@@ -2143,20 +2144,8 @@ fn flag_value_slot(command: &str, flag: &str) -> Option<SlotKind> {
             "--location" | "--v8-flags" | "--seed" | "--inspect" | "--inspect-brk"
             | "--inspect-wait" | "--node-modules-dir",
         ) => Some(SlotKind::Value),
-        // The attached form `make -j4` carries its own value: the slot after
-        // it is a target, not a path.
-        ("make", flag) if is_attached_jobs_flag(flag) => Some(SlotKind::Value),
         _ => None,
     }
-}
-
-/// `make -j<digits>`: the jobs flag with its value attached.
-fn is_attached_jobs_flag(flag: &str) -> bool {
-    flag.len() > 2
-        && flag.starts_with("-j")
-        && flag[2..]
-            .chars()
-            .all(|character| character.is_ascii_digit())
 }
 
 #[cfg(test)]

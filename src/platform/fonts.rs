@@ -16,7 +16,6 @@ use std::{
 };
 
 use regex::Regex;
-use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use super::run_bounded;
@@ -208,6 +207,20 @@ where
         temporary
             .write_all(&bytes)
             .map_err(|error| format!("cannot write {}: {error}", target.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temporary
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o644))
+                .map_err(|error| {
+                    format!("cannot set permissions on {}: {error}", target.display())
+                })?;
+        }
+        temporary
+            .as_file()
+            .sync_all()
+            .map_err(|error| format!("cannot sync {}: {error}", target.display()))?;
         temporary
             .persist(&target)
             .map_err(|error| format!("cannot install {}: {}", target.display(), error.error))?;
@@ -220,7 +233,7 @@ fn verify_font(asset: &FontAsset<'_>, bytes: &[u8]) -> Result<(), String> {
     if !(MIN_FONT_BYTES..=MAX_FONT_BYTES).contains(&bytes.len()) {
         return Err(format!("{} has an unexpected size", asset.name));
     }
-    if format!("{:x}", Sha256::digest(bytes)) != asset.sha256 {
+    if crate::sha256_hex(bytes) != asset.sha256 {
         return Err(format!("{} failed its SHA-256 check", asset.name));
     }
     Ok(())
@@ -702,7 +715,7 @@ mod tests {
     fn install_writes_verified_fonts_once() {
         let dir = tempfile::tempdir().expect("fonts dir");
         let payload = vec![7u8; 100 * 1024];
-        let sha256 = format!("{:x}", Sha256::digest(&payload));
+        let sha256 = crate::sha256_hex(&payload);
         let assets = [FontAsset {
             name: "TestNerdFont-Regular.ttf",
             sha256: &sha256,

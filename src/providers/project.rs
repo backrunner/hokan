@@ -505,11 +505,13 @@ impl ProjectProvider {
             (None, _) => format!("{invocation} {name}"),
             (Some(keyword), _) => format!("{invocation} {keyword} {name}"),
         };
+        let escaped_invocation =
+            escape_for_shell(invocation, QuoteContext::Unquoted, context.shell);
         let replacement = match position {
             Position::ScriptToken => escaped.clone(),
             Position::KeywordWord => format!("{keyword} {escaped}"),
             Position::CommandToken => escaped.clone(),
-            Position::ManagerWord => format!("{invocation} {escaped}"),
+            Position::ManagerWord => format!("{escaped_invocation} {escaped}"),
         };
         let display = resulting_primary(context, &replacement, &canonical);
         let mut candidate = Candidate::new(
@@ -569,8 +571,10 @@ impl ProjectProvider {
             .iter()
             .enumerate()
             .map(|(index, (name, description))| {
+                let escaped_invocation =
+                    escape_for_shell(invocation, QuoteContext::Unquoted, context.shell);
                 let replacement = match position {
-                    Position::ManagerWord => format!("{invocation} {name}"),
+                    Position::ManagerWord => format!("{escaped_invocation} {name}"),
                     _ => (*name).to_owned(),
                 };
                 let display =
@@ -648,7 +652,14 @@ impl ProjectProvider {
                             ),
                             Some(TextEdit {
                                 range: context.parsed.replacement.clone(),
-                                replacement: format!("{edit_prefix}{}", member.name),
+                                replacement: format!(
+                                    "{edit_prefix}{}",
+                                    escape_for_shell(
+                                        &member.name,
+                                        context.parsed.quote,
+                                        context.shell
+                                    )
+                                ),
                                 cursor_after: CursorPlacement::End,
                             }),
                             CandidateAction::InsertAndContinue {
@@ -987,7 +998,7 @@ fn node_options_allow_run(arguments: &[&str]) -> bool {
             )
             || word.starts_with("--eval=")
             || word.starts_with("--print=")
-            || word.len() > 2 && matches!(&word[..2], "-e" | "-p")
+            || word.len() > 2 && (word.starts_with("-e") || word.starts_with("-p"))
         {
             return false;
         }
@@ -1073,25 +1084,13 @@ fn add_recursive_script(
         .entry(name.to_owned())
         .and_modify(|script| {
             script.count += 1;
-            if risk_weight(risk) > risk_weight(script.risk) {
-                script.risk = risk;
-            }
+            script.risk = crate::completion::stricter_risk(script.risk, risk);
         })
         .or_insert_with(|| RecursiveScript {
             command: command.to_owned(),
             count: 1,
             risk,
         });
-}
-
-const fn risk_weight(risk: RiskLevel) -> u8 {
-    match risk {
-        RiskLevel::ReadOnly => 0,
-        RiskLevel::Low => 1,
-        RiskLevel::Medium => 2,
-        RiskLevel::High => 3,
-        RiskLevel::Unknown => 4,
-    }
 }
 
 /// Node package-manager positions (`manager_position`, `filter_position`,
@@ -1230,10 +1229,6 @@ fn restrict_after_exact_edit(context: &CompletionContext, candidates: &mut Vec<C
             .as_ref()
             .is_some_and(|edit| edit.replacement == escaped)
     });
-    if exact_choice.is_some_and(|candidate| candidate.kind == CandidateKind::Command) {
-        candidates.clear();
-        return;
-    }
     let exact = exact_choice.is_some();
     if !exact {
         return;
@@ -1317,6 +1312,15 @@ fn rule_file_invocation(context: &CompletionContext) -> Option<RuleFileInvocatio
         }
         if explicit_rule_file_option(tool, word) {
             return None;
+        }
+        if tool == "make"
+            && matches!(word, "-j" | "--jobs")
+            && words.get(index + 1).is_some_and(|next| {
+                !next.is_empty() && next.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        {
+            index += 2;
+            continue;
         }
         if is_rule_modifier_flag(tool, word) {
             index += 1;

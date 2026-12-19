@@ -475,3 +475,22 @@ fn compaction_threshold_uses_event_tail_bytes() {
     store.compact().expect("compact");
     assert!(!store.needs_compaction(1));
 }
+
+#[test]
+fn prune_drops_oldest_timestamps_even_when_imported_later() {
+    let directory = tempfile::tempdir().expect("directory");
+    let store = HistoryStore::open(directory.path()).expect("store");
+    let mut recent = event("recent-cmd");
+    recent.timestamp_ms = 2_000;
+    let mut old_import = event("old-imported-cmd");
+    old_import.timestamp_ms = 500;
+    old_import.imported = true;
+    store
+        .append_many(&[recent, old_import])
+        .expect("append recent then old import");
+    let (retained, removed) = store.prune(1).expect("prune");
+    assert_eq!((retained, removed), (1, 1));
+    let events = store.read().expect("read").events;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].command, "recent-cmd");
+}

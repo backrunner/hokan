@@ -93,13 +93,24 @@ pub(super) enum DirectoryPolicy {
 }
 
 pub(super) fn inspect_directory(path: &Path, policy: DirectoryPolicy) -> Check {
-    let metadata = match fs::metadata(path) {
+    let normalized = path.components().collect::<std::path::PathBuf>();
+    let metadata = match policy {
+        DirectoryPolicy::Private => fs::symlink_metadata(&normalized),
+        DirectoryPolicy::OwnerOnlyWrites => fs::metadata(&normalized),
+    };
+    let metadata = match metadata {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Check::new(CheckLevel::NotApplicable, "not created yet");
         }
         Err(error) => return Check::new(CheckLevel::Error, format!("cannot inspect: {error}")),
     };
+    if metadata.file_type().is_symlink() {
+        return Check::new(
+            CheckLevel::Error,
+            "private directory must not be a symbolic link",
+        );
+    }
     if !metadata.is_dir() {
         return Check::new(CheckLevel::Error, "path exists but is not a directory");
     }
@@ -146,7 +157,8 @@ pub(super) fn inspect_ai(config: Option<&Config>, paths: Option<&ConfigPaths>) -
     let (Some(config), Some(paths)) = (config, paths) else {
         return Check::new(CheckLevel::Error, "configuration is unavailable");
     };
-    let file_configured = config.ai.api_key_file.is_some();
+    let file_configured =
+        crate::config::resolve_credential_path(&config.ai, &paths.credentials_file).is_some();
     if !config.ai.enabled && !file_configured {
         return Check::new(CheckLevel::NotApplicable, "disabled; no credential is read");
     }
@@ -178,6 +190,15 @@ fn inspect_ai_credential(config: &Config, paths: &ConfigPaths) -> crate::Result<
             Err(error) => Err(error),
         }
         .map_err(|error| crate::Error::Config(error.to_string()));
+    }
+    if crate::config::AI_NO_AUTH_PROVIDER_SLUGS.contains(&config.ai.provider.trim()) {
+        if crate::config::resolve_credential_path(&config.ai, &paths.credentials_file).is_none() {
+            return Ok(());
+        }
+        return match crate::config::load_api_key(&config.ai, &paths.credentials_file) {
+            Ok(_) | Err(CredentialError::Missing) => Ok(()),
+            Err(error) => Err(crate::Error::Config(error.to_string())),
+        };
     }
     crate::config::load_api_key(&config.ai, &paths.credentials_file)
         .map(|_| ())
@@ -318,13 +339,14 @@ pub(super) fn inspect_update(
 /// Writability of the running executable's directory: package-manager
 /// installs live in system paths that self-update must not touch.
 fn inspect_update_exe(exe: &Path) -> Check {
-    if crate::update::managed_install(exe) {
+    let resolved = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    if crate::update::managed_install(&resolved) {
         return Check::new(
             CheckLevel::Warn,
             "managed installation; upgrade through your package manager",
         );
     }
-    let directory = exe.parent().unwrap_or(exe);
+    let directory = resolved.parent().unwrap_or(&resolved);
     if crate::update::directory_writable(directory) {
         Check::new(
             CheckLevel::Ok,

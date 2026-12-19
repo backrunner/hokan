@@ -33,6 +33,9 @@ fn real_session_title_tracks_foreground_and_returns_to_shell() {
 
 #[test]
 fn real_session_title_preserves_application_osc_until_prompt() {
+    if !command_exists("zsh") {
+        return;
+    }
     let mut terminal = TerminalSession::spawn();
     terminal.wait_for_screen("HK> ");
     let start = terminal.transcript.len();
@@ -53,10 +56,13 @@ fn real_session_title_preserves_application_osc_until_prompt() {
 
 #[test]
 fn real_session_title_tracks_exec_replacing_the_shell() {
+    if !command_exists("zsh") {
+        return;
+    }
     let mut terminal = TerminalSession::spawn();
     terminal.wait_for_screen("HK> ");
     let start = terminal.transcript.len();
-    terminal.write(b"exec /bin/sleep 30\r");
+    terminal.write(b"exec sleep 30\r");
     terminal.wait_for_bytes_since(start, b"\x1b]0;sleep\x07");
     terminal.write(b"\x03");
     terminal.wait_until_exit();
@@ -64,7 +70,7 @@ fn real_session_title_tracks_exec_replacing_the_shell() {
 
 #[test]
 fn real_session_title_crosses_tmux_when_window_titles_are_enabled() {
-    if !command_exists("tmux") {
+    if !command_exists("zsh") || !command_exists("tmux") {
         return;
     }
     let mut terminal = TerminalSession::spawn_in_tmux();
@@ -84,6 +90,9 @@ fn real_session_title_crosses_tmux_when_window_titles_are_enabled() {
 
 #[test]
 fn real_session_title_preserves_theme_prompt_and_can_be_disabled() {
+    if !command_exists("zsh") {
+        return;
+    }
     for enabled in [true, false] {
         let (home, work) = fixture_directories();
         fs::write(
@@ -182,6 +191,9 @@ fn real_session_title_publishes_sanitized_command_summary_across_shells() {
 
 #[test]
 fn real_session_process_mode_tracks_pipeline_after_leader_exits() {
+    if !command_exists("zsh") {
+        return;
+    }
     let (home, work) = fixture_directories();
     fs::write(
         home.path().join(".config/hokan/config.toml"),
@@ -204,6 +216,9 @@ fn real_session_process_mode_tracks_pipeline_after_leader_exits() {
 
 #[test]
 fn real_session_osc1_does_not_suppress_hokan_titles() {
+    if !command_exists("zsh") {
+        return;
+    }
     let (home, work) = fixture_directories();
     fs::write(
         home.path().join(".zshrc"),
@@ -225,6 +240,9 @@ fn real_session_osc1_does_not_suppress_hokan_titles() {
 
 #[test]
 fn real_session_bridges_vscode_cwd_with_nonce_and_isolates_child_env() {
+    if !command_exists("zsh") {
+        return;
+    }
     let (home, work) = fixture_directories();
     let subdir = work.path().join("sub dir");
     fs::create_dir(&subdir).expect("subdir");
@@ -256,6 +274,9 @@ fn real_session_bridges_vscode_cwd_with_nonce_and_isolates_child_env() {
 
 #[test]
 fn real_session_emits_osc7_cwd_outside_vscode() {
+    if !command_exists("zsh") {
+        return;
+    }
     let (home, work) = fixture_directories();
     let subdir = work.path().join("sub dir");
     fs::create_dir(&subdir).expect("subdir");

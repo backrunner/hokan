@@ -116,7 +116,8 @@ fn parse_pnpm_workspace_globs(text: &str) -> Vec<String> {
             continue;
         }
         let indent = line.len() - line.trim_start().len();
-        if indent <= packages_indent.unwrap_or_default() {
+        let packages_indent = packages_indent.unwrap_or_default();
+        if indent < packages_indent || (indent == packages_indent && !trimmed.starts_with('-')) {
             break;
         }
         let Some(entry) = trimmed.strip_prefix('-') else {
@@ -537,5 +538,11 @@ mod tests {
     fn non_workspace_directories_yield_none() {
         let root = tempfile::tempdir().expect("root");
         assert!(discover_node_workspace(root.path()).is_none());
+    }
+
+    #[test]
+    fn parses_zero_indented_pnpm_workspace_sequence() {
+        let globs = parse_pnpm_workspace_globs("packages:\n- 'apps/*'\n- 'packages/*'\n");
+        assert_eq!(globs, ["apps/*", "packages/*"]);
     }
 }

@@ -309,7 +309,16 @@ impl OverlayCompositor {
                 key.rect.y = key.rect.y.saturating_sub(scroll);
                 buffer.area = key.rect;
             } else {
-                self.footprint = None;
+                let drop_rows = scroll.saturating_sub(key.rect.y);
+                if drop_rows >= key.rect.height {
+                    self.footprint = None;
+                } else {
+                    let drop_cells = usize::from(drop_rows) * usize::from(key.rect.width);
+                    buffer.content.drain(..drop_cells.min(buffer.content.len()));
+                    key.rect.y = 0;
+                    key.rect.height = key.rect.height.saturating_sub(drop_rows);
+                    buffer.area = key.rect;
+                }
             }
         }
         self.generation = self.generation.saturating_add(1);
@@ -578,7 +587,11 @@ mod tests {
         );
         assert_eq!(second.staged().changed_rows, vec![4, 5, 6]);
 
-        let mut parser = vt100::Parser::new(24, 80, 0);
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(24).expect("non-zero rows"),
+            std::num::NonZeroU16::new(80).expect("non-zero cols"),
+            0,
+        );
         parser.process(&first_bytes);
         assert_eq!(parser.screen().cell(4, 0).expect("cell").contents(), "╭");
         parser.process(bytes);
@@ -654,7 +667,11 @@ mod tests {
             )
             .expect("moved frame should compose");
 
-        let mut parser = vt100::Parser::new(24, 80, 0);
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(24).expect("non-zero rows"),
+            std::num::NonZeroU16::new(80).expect("non-zero cols"),
+            0,
+        );
         parser.process(&first_bytes);
         parser.process(b"\x1b[6;1Hfg");
         parser.process(&second.staged().bytes);
@@ -724,7 +741,11 @@ mod tests {
             )
             .expect("moved frame should compose");
 
-        let mut parser = vt100::Parser::new(24, 80, 0);
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(24).expect("non-zero rows"),
+            std::num::NonZeroU16::new(80).expect("non-zero cols"),
+            0,
+        );
         parser.process(&first_bytes);
         parser.process(b"\x1b[24;1H\n");
         parser.process(&second.staged().bytes);
@@ -790,7 +811,11 @@ mod tests {
             .expect("moved frame should compose");
         // The old buffer no longer describes the screen, so the vacated cells
         // are left alone rather than blanking live shell content.
-        let mut parser = vt100::Parser::new(24, 80, 0);
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(24).expect("non-zero rows"),
+            std::num::NonZeroU16::new(80).expect("non-zero cols"),
+            0,
+        );
         parser.process(&first_bytes);
         parser.process(&second.staged().bytes);
         assert_eq!(parser.screen().cell(4, 0).expect("cell").contents(), "╭");

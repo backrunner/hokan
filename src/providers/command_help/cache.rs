@@ -128,11 +128,26 @@ impl CommandHelpCache {
     #[must_use]
     pub fn peek(&self, command: &str) -> Option<Arc<CommandHelp>> {
         let search_path = self.search_path();
+        let base_command = command_for_cache_key(command);
+        let expected_executable = (!base_command.contains('/'))
+            .then(|| {
+                self.commands
+                    .as_ref()
+                    .map(|commands| commands.path(base_command))
+            })
+            .flatten();
         let mut entries = lock(&self.entries);
         let stale = matches!(
             entries.get(command),
             Some((Some(probe), _))
-                if probe.search_path != search_path || !probe.is_current()
+                if probe.search_path != search_path
+                    || expected_executable.as_ref().is_some_and(|expected| {
+                        !same_executable_option(
+                            probe.executable.as_ref().map(|stamp| stamp.path.as_path()),
+                            expected.as_deref(),
+                        )
+                    })
+                    || !probe.is_current()
         );
         if stale {
             entries.remove(command);
@@ -366,6 +381,26 @@ fn scope_cache_key(command: &str, scope: &[String]) -> String {
         key.push_str(word);
     }
     key
+}
+
+fn command_for_cache_key(key: &str) -> &str {
+    key.strip_prefix("\0help-scope\0")
+        .and_then(|rest| rest.split('\0').next())
+        .unwrap_or(key)
+}
+
+fn same_executable_option(probed: Option<&Path>, expected: Option<&Path>) -> bool {
+    match (probed, expected) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            left == right
+                || fs::canonicalize(left)
+                    .ok()
+                    .zip(fs::canonicalize(right).ok())
+                    .is_some_and(|(left, right)| left == right)
+        }
+        _ => false,
+    }
 }
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {

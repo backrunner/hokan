@@ -545,10 +545,13 @@ fn detect_line_indent(input: &str, token_start: usize) -> Option<String> {
         .then(|| prefix.to_owned())
 }
 
+const MAX_JSONC_DEPTH: usize = 128;
+
 struct JsoncCursor<'a> {
     input: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsoncCursor<'a> {
@@ -557,6 +560,7 @@ impl<'a> JsoncCursor<'a> {
             input,
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -641,56 +645,72 @@ impl<'a> JsoncCursor<'a> {
     }
 
     fn skip_object(&mut self) -> Result<(), String> {
-        self.pos += 1;
-        loop {
-            self.skip_ws_and_comments()?;
-            match self.peek() {
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                Some(b'"') => {
-                    self.scan_string()?;
-                    self.skip_ws_and_comments()?;
-                    if self.peek() != Some(b':') {
-                        return Err("expected ':' inside nested JSON object".into());
-                    }
-                    self.pos += 1;
-                    self.skip_ws_and_comments()?;
-                    self.skip_value()?;
-                    self.skip_ws_and_comments()?;
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b'}') => {}
-                        _ => return Err("expected ',' or '}' inside nested JSON object".into()),
-                    }
-                }
-                _ => return Err("expected key or '}' inside nested JSON object".into()),
-            }
+        if self.depth >= MAX_JSONC_DEPTH {
+            return Err("settings.json nesting depth exceeded limit".into());
         }
+        self.depth += 1;
+        let result = (|| {
+            self.pos += 1;
+            loop {
+                self.skip_ws_and_comments()?;
+                match self.peek() {
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    Some(b'"') => {
+                        self.scan_string()?;
+                        self.skip_ws_and_comments()?;
+                        if self.peek() != Some(b':') {
+                            return Err("expected ':' inside nested JSON object".into());
+                        }
+                        self.pos += 1;
+                        self.skip_ws_and_comments()?;
+                        self.skip_value()?;
+                        self.skip_ws_and_comments()?;
+                        match self.peek() {
+                            Some(b',') => self.pos += 1,
+                            Some(b'}') => {}
+                            _ => return Err("expected ',' or '}' inside nested JSON object".into()),
+                        }
+                    }
+                    _ => return Err("expected key or '}' inside nested JSON object".into()),
+                }
+            }
+        })();
+        self.depth -= 1;
+        result
     }
 
     fn skip_array(&mut self) -> Result<(), String> {
-        self.pos += 1;
-        loop {
-            self.skip_ws_and_comments()?;
-            match self.peek() {
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                Some(_) => {
-                    self.skip_value()?;
-                    self.skip_ws_and_comments()?;
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b']') => {}
-                        _ => return Err("expected ',' or ']' inside JSON array".into()),
-                    }
-                }
-                None => return Err("unterminated JSON array".into()),
-            }
+        if self.depth >= MAX_JSONC_DEPTH {
+            return Err("settings.json nesting depth exceeded limit".into());
         }
+        self.depth += 1;
+        let result = (|| {
+            self.pos += 1;
+            loop {
+                self.skip_ws_and_comments()?;
+                match self.peek() {
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    Some(_) => {
+                        self.skip_value()?;
+                        self.skip_ws_and_comments()?;
+                        match self.peek() {
+                            Some(b',') => self.pos += 1,
+                            Some(b']') => {}
+                            _ => return Err("expected ',' or ']' inside JSON array".into()),
+                        }
+                    }
+                    None => return Err("unterminated JSON array".into()),
+                }
+            }
+        })();
+        self.depth -= 1;
+        result
     }
 
     fn skip_primitive(&mut self) -> Result<(), String> {

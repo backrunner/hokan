@@ -254,7 +254,7 @@ fn repair(
             range: context.parsed.replacement.clone(),
             replacement: format!(
                 "{}{}",
-                slot.edit_prefix,
+                escape_edit_prefix(slot.edit_prefix, context.shell),
                 escape_path_with_root(&logical, context.shell, literal_root)
             ),
             cursor_after: CursorPlacement::End,

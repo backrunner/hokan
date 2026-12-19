@@ -506,13 +506,16 @@ fn parse_fish_line(line: &str, aliases: &mut ShellAliases) -> Option<PendingFunc
         return None;
     }
     if let Some(rest) = line.strip_prefix("function ") {
+        let rest = rest.trim_start();
         let name = rest
             .split([' ', ';', '\t'])
             .next()
             .unwrap_or_default()
             .trim();
         if valid_name(name) {
-            let after = rest[name.len()..]
+            let after = rest
+                .strip_prefix(name)
+                .unwrap_or_default()
                 .trim_start()
                 .trim_start_matches(';')
                 .trim();
@@ -813,5 +816,11 @@ source $RANDOM/dynamic.zsh
         text.push_str("\nalias after='ignored past the limit'\n");
         let aliases = parse(ShellKind::Zsh, &text);
         assert!(!aliases.contains("after"));
+    }
+
+    #[test]
+    fn unicode_whitespace_after_function_keyword_never_panics() {
+        let aliases = parse(ShellKind::Zsh, "function \u{00a0}hello() { echo ok; }\n");
+        assert!(aliases.contains("hello"));
     }
 }

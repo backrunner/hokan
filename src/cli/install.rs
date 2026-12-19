@@ -52,6 +52,7 @@ pub fn run_install(
     skip_editor_title: bool,
 ) -> crate::Result<()> {
     let executable = env::current_exe()?;
+    let executable = fs::canonicalize(&executable).unwrap_or(executable);
     run_install_with_executable(
         output,
         shell,
@@ -228,6 +229,7 @@ pub fn run_uninstall(
     integration_only: bool,
 ) -> crate::Result<()> {
     let executable = env::current_exe()?;
+    let executable = fs::canonicalize(&executable).unwrap_or(executable);
     run_uninstall_with_executable(output, shell, rc_file, integration_only, &executable)
 }
 

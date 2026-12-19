@@ -347,13 +347,19 @@ fn ref_candidate(
     boost: i16,
     edit_prefix: &str,
 ) -> Candidate {
+    let escaped_prefix = if edit_prefix.is_empty() {
+        String::new()
+    } else {
+        crate::parser::escape_for_shell(edit_prefix, context.parsed.quote, context.shell)
+    };
+    let escaped_name = crate::parser::escape_for_shell(name, context.parsed.quote, context.shell);
     let mut candidate = Candidate::new(
         context.query_id,
         name,
         description,
         Some(TextEdit {
             range: context.parsed.replacement.clone(),
-            replacement: format!("{edit_prefix}{name}"),
+            replacement: format!("{escaped_prefix}{escaped_name}"),
             cursor_after: CursorPlacement::End,
         }),
         CandidateAction::Insert,

@@ -97,8 +97,13 @@ async fn resolve_project(
     // (currentTier) without one needs a user-supplied GCP project, which
     // hokan has no support for, so this arm stays `None` and fails below
     // with `CodeAssistProject`. Only tier-less accounts onboard here.
-    let project = if let Some(project) = load.cloudaicompanion_project {
-        Some(project)
+    let project = if let Some(project) = load
+        .cloudaicompanion_project
+        .as_deref()
+        .map(str::trim)
+        .filter(|project| !project.is_empty())
+    {
+        Some(project.to_owned())
     } else if load.current_tier.is_some() {
         None
     } else {
@@ -159,7 +164,7 @@ async fn onboard(
             () = cancel.cancelled() => return Err(AiClientError::Cancelled),
             () = tokio::time::sleep(OPERATION_POLL_INTERVAL) => {}
         }
-        let url = format!("{}/v1internal/{name}", client.endpoint);
+        let url = operation_poll_url(&client.endpoint, &name)?;
         let body = send_and_read(
             client.client.get(&url).bearer_auth(auth.bearer.as_str()),
             cancel,
@@ -170,7 +175,35 @@ async fn onboard(
     Ok(operation
         .response
         .and_then(|response| response.cloudaicompanion_project)
-        .and_then(|project| project.id))
+        .and_then(|project| project.id)
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty()))
+}
+
+fn operation_poll_url(endpoint: &str, name: &str) -> Result<String, AiClientError> {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#' | '\\'))
+        || name
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(AiClientError::InvalidResponse);
+    }
+    let base = reqwest::Url::parse(endpoint).map_err(|_| AiClientError::Configuration)?;
+    let expected_prefix = format!("{}/v1internal/", base.path().trim_end_matches('/'));
+    let candidate = reqwest::Url::parse(&format!("{endpoint}/v1internal/{name}"))
+        .map_err(|_| AiClientError::InvalidResponse)?;
+    if candidate.origin() != base.origin()
+        || !candidate.path().starts_with(&expected_prefix)
+        || candidate.query().is_some()
+        || candidate.fragment().is_some()
+    {
+        return Err(AiClientError::InvalidResponse);
+    }
+    Ok(candidate.into())
 }
 
 fn parse_generate_response(body: &[u8]) -> Result<Vec<crate::ai::AiCommand>, AiClientError> {
@@ -183,7 +216,9 @@ fn parse_generate_response(body: &[u8]) -> Result<Vec<crate::ai::AiCommand>, AiC
         && let Some(content) = candidate.content
     {
         for part in content.parts {
-            if let Some(part_text) = part.text {
+            if !part.thought
+                && let Some(part_text) = part.text
+            {
                 text.push_str(&part_text);
             }
         }
@@ -328,6 +363,8 @@ struct CandidateContent {
 struct CandidatePart {
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    thought: bool,
 }
 
 #[cfg(test)]
@@ -601,5 +638,42 @@ mod tests {
             AiClientError::InvalidResponse
         );
         join.join().expect("server");
+    }
+
+    #[test]
+    fn skips_thought_parts_and_validates_operation_poll_names() {
+        let body = serde_json::json!({
+            "response": {
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"text": "let me think...", "thought": true},
+                            {"text": "{\"commands\":[{\"command\":\"ls\",\"explanation\":\"list\"}]}"}
+                        ]
+                    }
+                }]
+            }
+        });
+        let commands = parse_generate_response(&serde_json::to_vec(&body).expect("json"))
+            .expect("should ignore thought part");
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].command, "ls");
+
+        assert!(
+            operation_poll_url("https://cloudcode-pa.googleapis.com", "operations/123").is_ok()
+        );
+        for bad in [
+            "../other",
+            "/etc/passwd",
+            "operations/1?foo=bar",
+            "ops/1#frag",
+            "",
+        ] {
+            assert_eq!(
+                operation_poll_url("https://cloudcode-pa.googleapis.com", bad),
+                Err(AiClientError::InvalidResponse),
+                "{bad:?} must be rejected"
+            );
+        }
     }
 }

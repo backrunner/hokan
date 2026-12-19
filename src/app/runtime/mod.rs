@@ -223,6 +223,9 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
         .probe(sync_query.bytes)
         .map_err(output_error)?;
 
+    let mut signal_receiver = signal_receiver;
+    let mut worker_results = worker.results().clone();
+    let mut ai_receiver = ai_receiver;
     let mut exit_status: Option<ExitStatus> = None;
     let mut terminating = false;
     let mut termination_started = None;
@@ -285,9 +288,11 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
             recv(signal_receiver) -> message => {
                 if let Ok(message) = message {
                     terminating |= handle_signal(message, &mut state, &mut pty, output.handle())?;
+                } else {
+                    signal_receiver = never();
                 }
             }
-            recv(worker.results()) -> message => {
+            recv(worker_results) -> message => {
                 if let Ok(result) = message {
                     handle_provider_result(result, &mut state, output.handle())?;
                     retry_pending_accept(
@@ -299,11 +304,15 @@ pub fn run_session(options: SessionOptions) -> crate::Result<u8> {
                         &config,
                         &ai_sender,
                     )?;
+                } else {
+                    worker_results = never();
                 }
             }
             recv(ai_receiver) -> message => {
                 if let Ok(result) = message {
                     handle_ai_result(result, &mut state, output.handle())?;
+                } else {
+                    ai_receiver = never();
                 }
             }
             recv(tmux_cursor_results) -> message => {

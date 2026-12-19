@@ -15,7 +15,6 @@ use std::{
 use ed25519_dalek::{Signature, VerifyingKey};
 use fs2::FileExt;
 use semver::Version;
-use sha2::{Digest, Sha256};
 
 use super::{
     UpdateError, UpgradeOutcome, UpgradePaths,
@@ -117,7 +116,7 @@ pub(crate) fn download_and_install(
     archive_file.write_all(&archive)?;
     archive_file.as_file().sync_all()?;
 
-    let actual = format!("{:x}", Sha256::digest(&archive));
+    let actual = crate::sha256_hex(&archive);
     if !actual.eq_ignore_ascii_case(&expected) {
         return Err(UpdateError::ChecksumMismatch);
     }
@@ -544,11 +543,8 @@ mod tests {
                 "#!/bin/sh\ntouch '{}'\necho hokan 9.9.9\n",
                 marker.display()
             ));
-            let sums = sha256sums_for(&[(
-                &format!("{:x}", Sha256::digest(&poisoned)),
-                &archive_asset("9.9.9"),
-            )])
-            .into_bytes();
+            let sums = sha256sums_for(&[(&crate::sha256_hex(&poisoned), &archive_asset("9.9.9"))])
+                .into_bytes();
             let signature = match mutation {
                 "tampered_sums" => sign_checksums(b"authentic checksum list"),
                 "wrong_key" => {

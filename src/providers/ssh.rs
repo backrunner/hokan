@@ -98,13 +98,23 @@ impl CandidateProvider for SshHostProvider {
                 })
                 .map(|host| {
                     let completed = format!("{user}{host}");
+                    let escaped = crate::parser::escape_for_shell(
+                        &completed,
+                        context.parsed.quote,
+                        context.shell,
+                    );
                     let host_replacement = if scp_remote {
-                        format!("{completed}:")
+                        format!("{escaped}:")
                     } else {
-                        completed.clone()
+                        escaped
                     };
                     let replacement = if slot == HostSlot::BareCommand {
-                        format!("{command} {host_replacement}")
+                        let escaped_cmd = crate::parser::escape_for_shell(
+                            command,
+                            crate::parser::QuoteContext::Unquoted,
+                            context.shell,
+                        );
+                        format!("{escaped_cmd} {host_replacement}")
                     } else {
                         host_replacement
                     };
@@ -304,8 +314,8 @@ pub(crate) fn attached_short_value_flags(command: &str) -> &'static [&'static st
     }
 }
 
-/// (mtime+length fingerprint, parsed hosts) per config path.
-type CacheEntry = ((u64, u128), Arc<Vec<String>>);
+/// (mtime+length fingerprint, parsed hosts and includes) per config path.
+type CacheEntry = ((u64, u128), Arc<(Arc<Vec<String>>, Vec<String>)>);
 
 /// Parsed host lists keyed by config path, invalidated by an mtime+length
 /// fingerprint like [`crate::project::ProjectCache`].
@@ -318,18 +328,20 @@ impl SshConfigCache {
     /// Hosts of a config file, with its `Include` lines followed one level
     /// deep (includes inside includes are ignored).
     fn hosts_from_config(&self, path: &Path) -> Arc<Vec<String>> {
-        let mut hosts = (*self.hosts_from(path)).clone();
-        let Ok(text) = crate::local_file::read_regular_text(path, MAX_CONFIG_BYTES) else {
-            return Arc::new(hosts);
-        };
+        let parsed = self.parsed_from(path);
+        let (base_hosts, includes) = parsed.as_ref();
+        if includes.is_empty() {
+            return Arc::clone(base_hosts);
+        }
+        let mut hosts = base_hosts.as_ref().clone();
         let mut included_files = 0;
-        'includes: for include in parse_config(&text).1 {
-            for resolved in resolve_includes(path, &include) {
+        'includes: for include in includes {
+            for resolved in resolve_includes(path, include) {
                 if included_files >= MAX_INCLUDE_FILES {
                     break 'includes;
                 }
                 included_files += 1;
-                for host in self.hosts_from(&resolved).iter() {
+                for host in self.parsed_from(&resolved).0.iter() {
                     if !hosts.contains(host) {
                         hosts.push(host.clone());
                     }
@@ -339,28 +351,27 @@ impl SshConfigCache {
         Arc::new(hosts)
     }
 
-    /// Hosts of one file only, cached by fingerprint.
-    fn hosts_from(&self, path: &Path) -> Arc<Vec<String>> {
+    /// Hosts and Include directives of one file only, cached by fingerprint.
+    fn parsed_from(&self, path: &Path) -> Arc<(Arc<Vec<String>>, Vec<String>)> {
         let Some(fingerprint) = fingerprint(path) else {
-            return Arc::new(Vec::new());
+            return Arc::new((Arc::new(Vec::new()), Vec::new()));
         };
-        if let Some(hosts) = self.entries.lock().ok().and_then(|entries| {
+        if let Some(entry) = self.entries.lock().ok().and_then(|entries| {
             entries
                 .get(path)
                 .filter(|(cached, _)| *cached == fingerprint)
-                .map(|(_, hosts)| Arc::clone(hosts))
+                .map(|(_, parsed)| Arc::clone(parsed))
         }) {
-            return hosts;
+            return entry;
         }
-        let hosts = Arc::new(
-            crate::local_file::read_regular_text(path, MAX_CONFIG_BYTES)
-                .map(|text| parse_config(&text).0)
-                .unwrap_or_default(),
-        );
+        let (hosts, includes) = crate::local_file::read_regular_text(path, MAX_CONFIG_BYTES)
+            .map(|text| parse_config(&text))
+            .unwrap_or_default();
+        let parsed = Arc::new((Arc::new(hosts), includes));
         if let Ok(mut entries) = self.entries.lock() {
-            entries.insert(path.to_owned(), (fingerprint, Arc::clone(&hosts)));
+            entries.insert(path.to_owned(), (fingerprint, Arc::clone(&parsed)));
         }
-        hosts
+        parsed
     }
 }
 
@@ -579,13 +590,13 @@ mod tests {
         let config = directory.path().join("config");
         fs::write(&config, "Host alpha\n").expect("config");
         let cache = SshConfigCache::default();
-        let first = cache.hosts_from(&config);
+        let first = cache.hosts_from_config(&config);
         assert_eq!(first.as_slice(), ["alpha"]);
-        let cached = cache.hosts_from(&config);
+        let cached = cache.hosts_from_config(&config);
         assert!(Arc::ptr_eq(&first, &cached), "unchanged file stays cached");
 
         fs::write(&config, "Host alpha beta-longer\n").expect("rewrite");
-        let reloaded = cache.hosts_from(&config);
+        let reloaded = cache.hosts_from_config(&config);
         assert_eq!(reloaded.as_slice(), ["alpha", "beta-longer"]);
     }
 

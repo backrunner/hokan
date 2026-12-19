@@ -939,7 +939,7 @@ fn delegated_non_executable_mode(kind: DelegatedExecutableKind, word: &str) -> b
             || word.starts_with("--module=")
             || word.starts_with("--script=")
             || word.starts_with("--gui-script=")
-            || word.len() > 2 && matches!(&word[..2], "-m" | "-s"))
+            || word.len() > 2 && (word.starts_with("-m") || word.starts_with("-s")))
 }
 
 fn delegated_value_option(kind: DelegatedExecutableKind, action_seen: bool, word: &str) -> bool {

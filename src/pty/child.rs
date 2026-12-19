@@ -124,12 +124,26 @@ impl PtyChild {
     }
 
     pub fn signal_foreground(&self, signal: Signal) -> crate::Result<()> {
-        let process_group = self
-            .foreground_process_group()
-            .or_else(|| self.shell_process_group())
+        let foreground = self.foreground_process_group();
+        let shell_group = self.shell_process_group();
+        let process_group = foreground
+            .or(shell_group)
             .ok_or_else(|| crate::Error::Pty("child process group is unavailable".into()))?;
         match nix::sys::signal::killpg(nix::unistd::Pid::from_raw(process_group), signal) {
             Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+            // A setuid/root foreground child (e.g. `sudo`) belongs to another UID
+            // and rejects `killpg` with EPERM; fall back to the shell group on
+            // termination signals and never crash Hokan.
+            Err(nix::errno::Errno::EPERM) => {
+                if matches!(signal, Signal::SIGTERM | Signal::SIGHUP)
+                    && let Some(shell_group) = shell_group
+                    && shell_group != process_group
+                {
+                    let _ =
+                        nix::sys::signal::killpg(nix::unistd::Pid::from_raw(shell_group), signal);
+                }
+                Ok(())
+            }
             Err(error) => Err(nix_io(error)),
         }
     }

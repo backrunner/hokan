@@ -368,6 +368,11 @@ pub(super) fn handle_input_event(
     if state.shell.exact_buffer_sync() {
         if matches!(event.kind, InputKind::Raw | InputKind::PasteFragment { .. }) {
             state.buffer.mark_uncertain();
+            state.overlay_visible = false;
+            state.pending_confirm = None;
+            state.selection_intent = None;
+            state.pending_accept = None;
+            worker.cancel();
             output.hide_overlay().map_err(output_error)?;
         }
         return Ok(());
@@ -381,6 +386,10 @@ pub(super) fn handle_input_event(
         }
         MirrorOutcome::Uncertain => {
             state.overlay_visible = false;
+            state.pending_confirm = None;
+            state.selection_intent = None;
+            state.pending_accept = None;
+            worker.cancel();
             output.hide_overlay().map_err(output_error)?;
         }
         MirrorOutcome::Submitted | MirrorOutcome::Unchanged => {}
@@ -472,7 +481,16 @@ fn activate_selected(
             // submits text the user saw in full (they typed it, or they
             // explicitly selected it and confirmed when it is dangerous).
             output.hide_overlay().map_err(output_error)?;
-            replace_shell_buffer(state.shell, &text, cursor, pty, session)?;
+            if let Err(error) = replace_shell_buffer(state.shell, &text, cursor, pty, session) {
+                return match error {
+                    crate::Error::Shell(message) => {
+                        state.status = Some(format!("HK-ACT-REJECT {message}"));
+                        render_current(state, output)?;
+                        Ok(ActivationAttempt::Rejected)
+                    }
+                    other => Err(other),
+                };
+            }
             state.overlay_visible = false;
             if repairing_path {
                 // The next Enter belongs to the repaired command, not the
@@ -494,7 +512,16 @@ fn activate_selected(
             let text = "hokan ai setup".to_owned();
             // Same explicit edit-back contract as ReplaceBuffer above.
             output.hide_overlay().map_err(output_error)?;
-            replace_shell_buffer(state.shell, &text, text.len(), pty, session)?;
+            if let Err(error) = replace_shell_buffer(state.shell, &text, text.len(), pty, session) {
+                return match error {
+                    crate::Error::Shell(message) => {
+                        state.status = Some(format!("HK-ACT-REJECT {message}"));
+                        render_current(state, output)?;
+                        Ok(ActivationAttempt::Rejected)
+                    }
+                    other => Err(other),
+                };
+            }
             state.overlay_visible = false;
             if !state.shell.exact_buffer_sync() {
                 let cursor = text.len();
@@ -600,6 +627,22 @@ fn execute_text(
     worker: &ProviderWorker,
     text: String,
 ) -> crate::Result<()> {
+    if text.chars().any(char::is_control) || text.len() > crate::shell::EDIT_MAX_BYTES {
+        state.status =
+            Some("HK-ACT-REJECT command text is unsafe or too large for shell execution".into());
+        return render_current(state, output);
+    }
+    if matches!(state.shell, ShellKind::Zsh | ShellKind::Fish)
+        && let Err(error) = session.write_edit(&text, text.len())
+    {
+        return match error {
+            crate::Error::Shell(message) => {
+                state.status = Some(format!("HK-ACT-REJECT {message}"));
+                render_current(state, output)
+            }
+            other => Err(other),
+        };
+    }
     state.pending_command = Some(text.clone());
     state.begin_foreground(worker);
     output.hide_overlay().map_err(output_error)?;
@@ -618,7 +661,6 @@ fn execute_text(
     }
     match state.shell {
         ShellKind::Zsh => {
-            session.write_edit(&text, text.len())?;
             if let Some(sequence) = accept_sequence(state.shell) {
                 pty.write_all(sequence)?;
             }
@@ -632,7 +674,6 @@ fn execute_text(
         ShellKind::Fish => {
             // PTY input is FIFO-ordered: the widget replaces the commandline,
             // then the appended carriage return executes it.
-            session.write_edit(&text, text.len())?;
             pty.write_all(replacement_sequence(state.shell))?;
             pty.write_all(b"\r")?;
         }

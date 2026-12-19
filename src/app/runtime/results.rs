@@ -260,12 +260,20 @@ pub(super) fn handle_provider_result(
             .provider_batch_deadline
             .get_or_insert_with(|| Instant::now() + Duration::from_millis(16));
     }
-    state.status = result
+    let provider_warning = result
         .output
         .diagnostics
         .iter()
         .find(|diagnostic| diagnostic.level == crate::completion::DiagnosticLevel::Warning)
         .map(|diagnostic| diagnostic.message.clone());
+    if provider_warning.is_some()
+        || !state
+            .status
+            .as_deref()
+            .is_some_and(|status| status.starts_with("HK-CFG-RESTART "))
+    {
+        state.status = provider_warning;
+    }
     if result.final_batch
         && !result.output.diagnostics.is_empty()
         && let Some(log) = &state.debug_log

@@ -154,8 +154,10 @@ if [[ -n ${HOKAN_ACTIVE:-} && -n ${HOKAN_CONTROL_FIFO:-} && -z ${__HOKAN_ZSH_LOA
   add-zle-hook-widget line-pre-redraw __hokan_line_pre_redraw
   zle -N __hokan_apply
   bindkey '\e[99~' __hokan_apply
+  bindkey -M vicmd '\e[99~' __hokan_apply
   zle -N __hokan_apply_accept
   bindkey '\e[98~' __hokan_apply_accept
+  bindkey -M vicmd '\e[98~' __hokan_apply_accept
   setopt prompt_subst
   __hokan_refresh_prompt
 fi
@@ -206,6 +208,7 @@ if [[ -n ${HOKAN_ACTIVE:-} && -n ${HOKAN_CONTROL_FIFO:-} && -z ${__HOKAN_BASH_LO
       __hokan_last_history=$current_history
     fi
     __hokan_sync_path
+    __hokan_refresh_ps1
     __hokan_prompt_id=$((__hokan_prompt_id + 1))
     printf 'HKP2\tPROMPT\t%d\t%s\t%s\0' "$__hokan_prompt_id" \
       "${HISTCONTROL:-}" "$PWD" >&9
@@ -218,6 +221,14 @@ if [[ -n ${HOKAN_ACTIVE:-} && -n ${HOKAN_CONTROL_FIFO:-} && -z ${__HOKAN_BASH_LO
   __hokan_prompt_marker() {
     printf '\033]6973;hokan;1;%s;prompt;%d;%s\033\\' \
       "$HOKAN_SESSION_TOKEN" "$__hokan_prompt_id" "$HOKAN_PROMPT_CRC"
+  }
+
+  __hokan_refresh_ps1() {
+    local marker='\[$(__hokan_prompt_marker)\]'
+    case "${PS1:-}" in
+      *"$marker"*) ;;
+      *) PS1="${PS1:-}${marker}" ;;
+    esac
   }
 
   __hokan_apply() {
@@ -241,13 +252,21 @@ if [[ -n ${HOKAN_ACTIVE:-} && -n ${HOKAN_CONTROL_FIFO:-} && -z ${__HOKAN_BASH_LO
   }
 
   bind -x '"\C-x\C-]":__hokan_apply'
-  __hokan_original_prompt_command=${PROMPT_COMMAND:-}
-  PROMPT_COMMAND='__hokan_last_status=$?; __hokan_restore_status;'
-  if [[ -n $__hokan_original_prompt_command ]]; then
-    PROMPT_COMMAND+=" $__hokan_original_prompt_command;"
+  if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -'*a*' PROMPT_COMMAND='* ]]; then
+    PROMPT_COMMAND=(
+      '__hokan_last_status=$?; __hokan_restore_status'
+      "${PROMPT_COMMAND[@]}"
+      '__hokan_prompt_command'
+    )
+  else
+    __hokan_original_prompt_command=${PROMPT_COMMAND:-}
+    PROMPT_COMMAND='__hokan_last_status=$?; __hokan_restore_status'
+    if [[ -n $__hokan_original_prompt_command ]]; then
+      PROMPT_COMMAND+=$'\n'"$__hokan_original_prompt_command"
+    fi
+    PROMPT_COMMAND+=$'\n__hokan_prompt_command'
   fi
-  PROMPT_COMMAND+=' __hokan_prompt_command'
-  PS1="${PS1}"'\[$(__hokan_prompt_marker)\]'
+  __hokan_refresh_ps1
 fi
 "#
     .to_owned()
@@ -317,11 +336,17 @@ if test -n "$HOKAN_ACTIVE"; and test -n "$HOKAN_CONTROL_FIFO"; \
     builtin exit 0
   end
 
+  function __hokan_restore_status
+    return $argv[1]
+  end
+
   functions -c fish_prompt __hokan_original_fish_prompt
   function fish_prompt
+    set -l __hokan_prompt_status $status
     set -g __hokan_prompt_id (math $__hokan_prompt_id + 1)
     __hokan_sync_path
     __hokan_emit_prompt
+    __hokan_restore_status $__hokan_prompt_status
     __hokan_original_fish_prompt
     printf '\033]6973;hokan;1;%s;prompt;%d;%s\033\\' \
       "$HOKAN_SESSION_TOKEN" $__hokan_prompt_id "$HOKAN_PROMPT_CRC"

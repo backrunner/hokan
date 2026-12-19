@@ -52,7 +52,11 @@ fn scroll_room_bytes_scroll_from_the_last_row() {
 
 #[test]
 fn scroll_room_bytes_perform_real_scrolls_for_a_mid_screen_cursor() {
-    let mut parser = vt100::Parser::new(24, 80, 0);
+    let mut parser = vt100::Parser::new(
+        std::num::NonZeroU16::new(24).expect("non-zero rows"),
+        std::num::NonZeroU16::new(80).expect("non-zero cols"),
+        0,
+    );
     parser.process(b"\x1b[21;1HROW_A");
     parser.process(b"\x1b[23;1HHK> echo LONG");
     assert_eq!(parser.screen().cursor_position(), (22, 13));
@@ -478,7 +482,11 @@ fn hide_after_partial_shell_overwrite_clears_only_hokan_footprint() {
 
     actor.hide_overlay().expect("overlay should hide");
     let output = actor.guard.finish().expect("guard should finish");
-    let mut parser = vt100::Parser::new(24, 80, 0);
+    let mut parser = vt100::Parser::new(
+        std::num::NonZeroU16::new(24).expect("non-zero rows"),
+        std::num::NonZeroU16::new(80).expect("non-zero cols"),
+        0,
+    );
     parser.process(&output);
 
     // Shell-owned text survives, while untouched top and bottom borders from
@@ -1085,7 +1093,11 @@ fn scrolling_child_segment_erases_footprint_before_forwarding() {
 
     // Replay the whole transcript: the box is erased before the scroll, so
     // neither the screen nor the scrollback can hold painted cells.
-    let mut parser = vt100::Parser::new(24, 80, 64);
+    let mut parser = vt100::Parser::new(
+        std::num::NonZeroU16::new(24).expect("non-zero rows"),
+        std::num::NonZeroU16::new(80).expect("non-zero cols"),
+        64,
+    );
     parser.process(&output);
     let screen = parser.screen();
     for row in 0..24 {

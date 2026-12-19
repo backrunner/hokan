@@ -465,4 +465,32 @@ fn truncation_marks_overflow_with_an_ellipsis() {
     assert_eq!(truncate_to_width("abcdef", 4), "abc…");
     assert_eq!(truncate_to_width("abc", 4), "abc");
     assert_eq!(truncate_to_width("中文abc", 3), "中…");
+    assert_eq!(truncate_to_width("ae\u{0301}bc", 3), "ae\u{0301}…");
+}
+
+#[test]
+fn narrow_surface_renders_without_panicking_or_breaking_borders() {
+    for cols in 2..=8 {
+        let size = TerminalSize::new(10, cols).expect("valid terminal size");
+        let geometry = SurfaceGeometry::new(1, size, 3).expect("valid narrow geometry");
+        let renderer = OverlaySurfaceRenderer::new(3, SurfaceTheme::default(), true);
+        let buffer = renderer.render(
+            geometry,
+            &OverlayView::with_rows(
+                vec![OverlayRow::new(
+                    1,
+                    "SPEC",
+                    "git status",
+                    "desc",
+                    RiskLevel::High,
+                )],
+                Some(1),
+            ),
+        );
+        let area = *buffer.area();
+        if area.width >= 3 {
+            assert_eq!(buffer[(area.x, area.y + 1)].symbol(), "│");
+            assert_eq!(buffer[(area.x + area.width - 1, area.y + 1)].symbol(), "│");
+        }
+    }
 }

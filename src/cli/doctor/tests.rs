@@ -556,3 +556,35 @@ fn editor_title_doctor_check_reports_defaults_configured_and_custom_states() {
     assert!(ok.detail.contains("Cursor uses ${sequence}"));
     assert!(ok.detail.contains("VS Code"));
 }
+
+#[test]
+fn doctor_accepts_no_auth_providers_and_rejects_symlinked_private_state_dir() {
+    let directory = tempfile::tempdir().expect("directory");
+    let paths = ConfigPaths {
+        config_file: directory.path().join("config.toml"),
+        credentials_file: directory.path().join("credentials.toml"),
+        specs_directory: directory.path().join("specs"),
+        state_directory: directory.path().join("state-link"),
+        cache_directory: directory.path().join("cache"),
+    };
+    let target = directory.path().join("real-state");
+    fs::create_dir(&target).expect("target");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).expect("mode");
+        symlink(&target, &paths.state_directory).expect("symlink");
+        let check = inspect_directory(&paths.state_directory, DirectoryPolicy::Private);
+        assert_eq!(check.level, CheckLevel::Error);
+        assert!(check.detail.contains("symbolic link"), "{}", check.detail);
+    }
+
+    let mut config = Config::default();
+    config.ai.enabled = true;
+    config.ai.provider = "ollama".into();
+    config.ai.endpoint = "http://127.0.0.1:11434/v1".into();
+    config.ai.model = "llama3.2".into();
+    config.ai.api_key_env.clear();
+    let ai = inspect_ai(Some(&config), Some(&paths));
+    assert_eq!(ai.level, CheckLevel::Ok, "{}", ai.detail);
+}

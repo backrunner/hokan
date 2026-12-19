@@ -137,7 +137,8 @@ impl CandidateProvider for FilesystemProvider {
                 }
                 // The edit replaces the complete raw token, including any open quote.
                 let escaped = escape_path_with_root(&logical, context.shell, literal_root);
-                let replacement = format!("{}{}", slot.edit_prefix, escaped);
+                let escaped_prefix = escape_edit_prefix(slot.edit_prefix, context.shell);
+                let replacement = format!("{escaped_prefix}{escaped}");
                 if replacement.is_empty() {
                     return;
                 }
@@ -333,6 +334,13 @@ fn escape_path_with_root(
     } else {
         escape_path_for_shell(value, shell)
     }
+}
+
+pub(super) fn escape_edit_prefix(prefix: &str, shell: crate::shell::ShellKind) -> String {
+    if prefix.is_empty() {
+        return String::new();
+    }
+    escape_for_shell(prefix, crate::parser::QuoteContext::Unquoted, shell)
 }
 
 pub(super) fn scan_directory_with_root(

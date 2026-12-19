@@ -1,3 +1,5 @@
+use std::num::NonZeroU16;
+
 use super::{
     AnchorConfidence, CellPos, ScreenEpoch, ScreenRevision, SyncOwnership, TerminalSize,
     modes::TerminalInputModes,
@@ -99,8 +101,11 @@ impl vte::Perform for EffectObserver {
             (
                 [],
                 '@' | 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'H' | 'J' | 'K' | 'L' | 'M' | 'P'
-                | 'S' | 'T' | 'X' | 'd' | 'f' | 'm' | 'r',
+                | 'S' | 'T' | 'X' | 'd' | 'f' | 'm',
             ) => {}
+            // Bare CSI r resets DECSTBM to full-screen; parameterized forms
+            // restrict the scroll region, which breaks overlay CUP/scroll math.
+            ([], 'r') if params.is_empty() => {}
             // Device/status queries have no screen side effect.  TUI clients
             // (Kimi in particular) use DA, CPR-like private queries, and
             // keyboard-protocol queries during startup.
@@ -132,7 +137,7 @@ impl vte::Perform for EffectObserver {
                             mode: 2004,
                             enabled: action == 'h',
                         }),
-                        [1 | 6 | 7 | 9 | 25 | 47 | 1047 | 1049] => {
+                        [1 | 7 | 9 | 25 | 47 | 1049] => {
                             if let [mode @ (1 | 9)] = *param {
                                 self.mode_changes.push(InputModeChange::Dec {
                                     mode,
@@ -229,6 +234,7 @@ pub struct TerminalModel {
     parser: vt100::Parser,
     observer_parser: vte::Parser,
     observer: EffectObserver,
+    scosc: ScoscTranslator,
     screen_revision: ScreenRevision,
     screen_epoch: ScreenEpoch,
     confidence: AnchorConfidence,
@@ -249,10 +255,13 @@ impl TerminalModel {
 
     #[must_use]
     pub fn new(size: TerminalSize) -> Self {
+        let rows = NonZeroU16::new(size.rows).unwrap_or(NonZeroU16::MIN);
+        let cols = NonZeroU16::new(size.cols).unwrap_or(NonZeroU16::MIN);
         Self {
-            parser: vt100::Parser::new(size.rows, size.cols, 0),
+            parser: vt100::Parser::new(rows, cols, 0),
             observer_parser: vte::Parser::new(),
             observer: EffectObserver::default(),
+            scosc: ScoscTranslator::default(),
             screen_revision: ScreenRevision::ZERO,
             screen_epoch: ScreenEpoch::ZERO,
             confidence: AnchorConfidence::Unknown,
@@ -269,7 +278,8 @@ impl TerminalModel {
         }
 
         let was_alternate = self.parser.screen().alternate_screen();
-        self.parser.process(&translate_scosc_scorc(bytes));
+        let translated = self.scosc.translate(bytes);
+        self.parser.process(&translated);
         self.observer_parser.advance(&mut self.observer, bytes);
         self.screen_revision = self
             .screen_revision
@@ -316,6 +326,10 @@ impl TerminalModel {
     }
 
     pub fn confirm_cursor(&mut self, position: CellPos) -> crate::Result<bool> {
+        let pending = self.scosc.flush();
+        if !pending.is_empty() {
+            self.parser.process(&pending);
+        }
         let cup = format!("\x1b[{};{}H", position.row + 1, position.col + 1);
         self.parser.process(cup.as_bytes());
         let confirmed = self.cursor() == position;
@@ -332,7 +346,19 @@ impl TerminalModel {
     }
 
     pub fn resize(&mut self, size: TerminalSize) -> crate::Result<()> {
-        self.parser.screen_mut().set_size(size.rows, size.cols);
+        let Some(rows) = NonZeroU16::new(size.rows) else {
+            return Err(crate::Error::InvalidGeometry(format!(
+                "terminal dimensions must be non-zero, got {}x{}",
+                size.rows, size.cols
+            )));
+        };
+        let Some(cols) = NonZeroU16::new(size.cols) else {
+            return Err(crate::Error::InvalidGeometry(format!(
+                "terminal dimensions must be non-zero, got {}x{}",
+                size.rows, size.cols
+            )));
+        };
+        self.parser.screen_mut().set_size(rows, cols);
         self.invalidate()
     }
 
@@ -410,7 +436,7 @@ impl TerminalModel {
         CursorRestore {
             position: self.cursor(),
             visible: !self.parser.screen().hide_cursor(),
-            sgr: self.parser.screen().attributes_formatted(),
+            sgr: self.parser.screen().attributes_formatted().into_bytes(),
         }
     }
 
@@ -472,31 +498,79 @@ impl TerminalModel {
 /// vt100 only models DECSC/DECRC (`ESC 7`/`ESC 8`); the xterm-style
 /// SCOSC/SCORC pair (`CSI s`/`CSI u`) is ignored, so a `tput rc` cursor
 /// restore would move the real cursor without the model knowing. Rewrite the
-/// bare forms for the parser feed only — the effect observer still sees the
-/// original bytes. Parameter forms are left untouched: `CSI Ps;Ps s` is
-/// DECSLRM, not a save.
-fn translate_scosc_scorc(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if !bytes
-        .windows(3)
-        .any(|window| window == b"\x1b[s" || window == b"\x1b[u")
-    {
-        return std::borrow::Cow::Borrowed(bytes);
-    }
-    let mut translated = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index..].starts_with(b"\x1b[s") {
-            translated.extend_from_slice(b"\x1b7");
-            index += 3;
-        } else if bytes[index..].starts_with(b"\x1b[u") {
-            translated.extend_from_slice(b"\x1b8");
-            index += 3;
-        } else {
-            translated.push(bytes[index]);
-            index += 1;
+/// bare forms for the parser feed only — even when split across PTY read
+/// chunks — while the effect observer still sees the original bytes. Parameter
+/// forms are left untouched: `CSI Ps;Ps s` is DECSLRM, not a save.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ScoscState {
+    #[default]
+    Ground,
+    Esc,
+    EscBracket,
+}
+
+#[derive(Debug, Default)]
+struct ScoscTranslator {
+    state: ScoscState,
+}
+
+impl ScoscTranslator {
+    fn translate<'a>(&mut self, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        if self.state == ScoscState::Ground && !bytes.contains(&0x1b) {
+            return std::borrow::Cow::Borrowed(bytes);
         }
+        let mut translated = Vec::with_capacity(bytes.len() + 2);
+        for &byte in bytes {
+            match self.state {
+                ScoscState::Ground => {
+                    if byte == 0x1b {
+                        self.state = ScoscState::Esc;
+                    } else {
+                        translated.push(byte);
+                    }
+                }
+                ScoscState::Esc => match byte {
+                    b'[' => self.state = ScoscState::EscBracket,
+                    0x1b => translated.push(0x1b),
+                    other => {
+                        translated.push(0x1b);
+                        translated.push(other);
+                        self.state = ScoscState::Ground;
+                    }
+                },
+                ScoscState::EscBracket => match byte {
+                    b's' => {
+                        translated.extend_from_slice(b"\x1b7");
+                        self.state = ScoscState::Ground;
+                    }
+                    b'u' => {
+                        translated.extend_from_slice(b"\x1b8");
+                        self.state = ScoscState::Ground;
+                    }
+                    0x1b => {
+                        translated.extend_from_slice(b"\x1b[");
+                        self.state = ScoscState::Esc;
+                    }
+                    other => {
+                        translated.extend_from_slice(b"\x1b[");
+                        translated.push(other);
+                        self.state = ScoscState::Ground;
+                    }
+                },
+            }
+        }
+        std::borrow::Cow::Owned(translated)
     }
-    std::borrow::Cow::Owned(translated)
+
+    fn flush(&mut self) -> Vec<u8> {
+        let flushed = match self.state {
+            ScoscState::Ground => Vec::new(),
+            ScoscState::Esc => vec![0x1b],
+            ScoscState::EscBracket => vec![0x1b, b'['],
+        };
+        self.state = ScoscState::Ground;
+        flushed
+    }
 }
 
 #[cfg(test)]
@@ -684,6 +758,34 @@ mod tests {
             assert!(
                 model.screen_epoch() > epoch,
                 "{bytes:?} must invalidate the epoch"
+            );
+        }
+    }
+
+    #[test]
+    fn scosc_scorc_split_across_chunks_and_unsupported_modes_invalidate() {
+        let mut model = model();
+        model
+            .confirm_cursor(CellPos::new(3, 5))
+            .expect("anchor cursor");
+        model.process(b"\x1b").expect("part 1");
+        model.process(b"[s").expect("part 2");
+        model.process(b"\x1b[10;20H").expect("move cursor");
+        assert_eq!(model.cursor(), CellPos::new(9, 19));
+        model.process(b"\x1b[").expect("part 3");
+        model.process(b"u").expect("part 4");
+        assert_eq!(model.cursor(), CellPos::new(3, 5));
+
+        for bytes in [
+            b"\x1b[?1047h".as_slice(),
+            b"\x1b[?6h".as_slice(),
+            b"\x1b[2;10r".as_slice(),
+        ] {
+            let epoch = model.screen_epoch();
+            model.process(bytes).expect("sequence should parse");
+            assert!(
+                model.screen_epoch() > epoch,
+                "{bytes:?} must invalidate epoch"
             );
         }
     }

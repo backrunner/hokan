@@ -7,6 +7,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -182,12 +183,12 @@ fn probe(cwd: &Path) -> GitContext {
     let Ok(output) = crate::platform::run_bounded(
         "git",
         [
-            "-C",
-            root.to_str().unwrap_or("."),
-            "status",
-            "--porcelain=v1",
-            "--branch",
-            "--ahead-behind",
+            OsStr::new("-C"),
+            root.as_os_str(),
+            OsStr::new("status"),
+            OsStr::new("--porcelain=v1"),
+            OsStr::new("--branch"),
+            OsStr::new("--ahead-behind"),
         ],
         STATUS_TIMEOUT,
         STATUS_MAX_OUTPUT_BYTES,
@@ -333,15 +334,15 @@ fn probe_refs(root: &Path) -> Option<Arc<GitRefs>> {
     let output = crate::platform::run_bounded(
         "git",
         [
-            "-C",
-            root.to_str().unwrap_or("."),
-            "for-each-ref",
+            OsStr::new("-C"),
+            root.as_os_str(),
+            OsStr::new("for-each-ref"),
             // %(HEAD) marks the checked-out branch, so a single run carries
             // everything ref completion needs.
-            "--format=%(HEAD)%09%(refname)",
-            "refs/heads",
-            "refs/remotes",
-            "refs/tags",
+            OsStr::new("--format=%(HEAD)%09%(refname)"),
+            OsStr::new("refs/heads"),
+            OsStr::new("refs/remotes"),
+            OsStr::new("refs/tags"),
         ],
         REFS_TIMEOUT,
         REFS_MAX_OUTPUT_BYTES,
@@ -363,13 +364,13 @@ fn probe_commits(root: &Path) -> Vec<GitCommit> {
     let Ok(output) = crate::platform::run_bounded(
         "git",
         [
-            "-C",
-            root.to_str().unwrap_or("."),
-            "log",
-            "--all",
-            "--format=%h%x09%s",
-            "--max-count=200",
-            "--no-show-signature",
+            OsStr::new("-C"),
+            root.as_os_str(),
+            OsStr::new("log"),
+            OsStr::new("--all"),
+            OsStr::new("--format=%h%x09%s"),
+            OsStr::new("--max-count=200"),
+            OsStr::new("--no-show-signature"),
         ],
         REFS_TIMEOUT,
         REFS_MAX_OUTPUT_BYTES,

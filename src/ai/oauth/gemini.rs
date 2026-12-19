@@ -49,6 +49,7 @@ async fn gemini_manual_flow(
         .append_pair("response_type", "code")
         .append_pair("scope", GEMINI_SCOPE)
         .append_pair("access_type", "offline")
+        .append_pair("prompt", "consent")
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", &state);

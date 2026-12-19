@@ -533,6 +533,13 @@ fn background_process_holding_pty_does_not_block_shutdown() {
     // A detached grandchild inherits the PTY slave, so the master never sees
     // EOF after zsh exits. Teardown must cancel the read pump instead of
     // waiting on it — otherwise `wait_until_exit` would outlive the sleep.
-    terminal.write(b"(sleep 300 &) ; exit\r");
+    let pid_file = terminal._work.path().join("sleeper.pid");
+    terminal.write(b"(sleep 300 & echo $! > sleeper.pid) ; exit\r");
     terminal.wait_until_exit();
+    if let Ok(raw) = fs::read_to_string(&pid_file)
+        && let Ok(pid) = raw.trim().parse::<i32>()
+        && pid > 0
+    {
+        let _ = signal::kill(Pid::from_raw(pid), Signal::SIGTERM);
+    }
 }

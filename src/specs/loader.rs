@@ -175,6 +175,14 @@ impl SpecRegistry {
                 });
                 return;
             }
+            if command.id != replaced && self.by_id.contains_key(&command.id) {
+                self.diagnostics.push(SpecDiagnostic {
+                    path: command.provenance.clone(),
+                    code: "HK-SPC-012",
+                    message: format!("duplicate command id or name for {:?}", command.name),
+                });
+                return;
+            }
             if let Some(previous) = self.by_id.remove(replaced) {
                 self.by_name.retain(|_, value| value.id != previous.id);
             }

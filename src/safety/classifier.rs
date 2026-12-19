@@ -200,35 +200,81 @@ fn command_segments(tokens: &[crate::parser::Token]) -> Vec<Vec<&str>> {
     ranges
         .iter()
         .map(|range| {
-            crate::parser::semantic_word_tokens(tokens, range)
+            let mut words: Vec<&str> = crate::parser::semantic_word_tokens(tokens, range)
                 .into_iter()
                 .map(|token| token.cooked_prefix.as_str())
-                .collect()
+                .collect();
+            strip_grouping_delimiters(&mut words);
+            words
         })
         .collect()
 }
 
-fn command_view<'a>(words: &'a [&'a str]) -> Option<CommandView<'a>> {
-    let analysis = crate::parser::effective_command_analysis(words, false);
-    let (mut index, mut indeterminate) = match analysis.state {
-        crate::parser::EffectiveCommandState::Found(index)
-        | crate::parser::EffectiveCommandState::WrapperCommand(index) => (index, false),
-        crate::parser::EffectiveCommandState::IndeterminateWrapper(index) => (index, true),
-        crate::parser::EffectiveCommandState::AwaitingCommand
-        | crate::parser::EffectiveCommandState::AwaitingWrapperValue => return None,
-    };
-    if let Some(dispatched) = dispatched_command_index(words, index) {
-        index = dispatched;
-    } else if dispatches_command(basename(words[index]), words.get(index + 1).copied()) {
-        indeterminate = true;
+/// Unwrap subshell `(...)` and brace-group `{ ...; }` delimiters so commands
+/// inside grouped syntax (`(rm -rf /)`, `(curl ... | sh)`, `{ rm -rf /; }`)
+/// are classified identically to ungrouped commands.
+fn strip_grouping_delimiters(words: &mut Vec<&str>) {
+    loop {
+        if let Some(first) = words.first_mut() {
+            let trimmed = first.trim_start_matches('(');
+            if trimmed.is_empty() || *first == "{" {
+                words.remove(0);
+                continue;
+            }
+            if trimmed != *first {
+                *first = trimmed;
+                continue;
+            }
+        }
+        if let Some(last) = words.last_mut() {
+            let trimmed = last.trim_end_matches(')');
+            if trimmed.is_empty() || *last == "}" {
+                words.pop();
+                continue;
+            }
+            if trimmed != *last {
+                *last = trimmed;
+                continue;
+            }
+        }
+        break;
     }
-    Some(CommandView {
-        name: basename(words[index]),
-        args: &words[index + 1..],
-        privileged: analysis.privileged,
-        opaque: analysis.opaque,
-        indeterminate,
-    })
+}
+
+fn command_view<'a>(words: &'a [&'a str]) -> Option<CommandView<'a>> {
+    let mut slice = words;
+    let mut privileged = false;
+    let mut opaque = false;
+    let mut indeterminate = false;
+    loop {
+        let analysis = crate::parser::effective_command_analysis(slice, false);
+        privileged |= analysis.privileged;
+        opaque |= analysis.opaque;
+        let index = match analysis.state {
+            crate::parser::EffectiveCommandState::Found(index)
+            | crate::parser::EffectiveCommandState::WrapperCommand(index) => index,
+            crate::parser::EffectiveCommandState::IndeterminateWrapper(index) => {
+                indeterminate = true;
+                index
+            }
+            crate::parser::EffectiveCommandState::AwaitingCommand
+            | crate::parser::EffectiveCommandState::AwaitingWrapperValue => return None,
+        };
+        if let Some(dispatched) = dispatched_command_index(slice, index) {
+            slice = &slice[dispatched..];
+            continue;
+        }
+        if dispatches_command(basename(slice[index]), slice.get(index + 1).copied()) {
+            indeterminate = true;
+        }
+        return Some(CommandView {
+            name: basename(slice[index]),
+            args: &slice[index + 1..],
+            privileged,
+            opaque,
+            indeterminate,
+        });
+    }
 }
 
 fn dispatches_command(command: &str, first_argument: Option<&str>) -> bool {
@@ -331,10 +377,7 @@ fn classify_simple_command(
     }
     if matches!(name, "kill" | "pkill" | "killall") {
         raise_with_reason(level, RiskLevel::Medium, reasons, RiskReason::ProcessSignal);
-        if args
-            .iter()
-            .any(|word| matches!(*word, "-9" | "-KILL" | "-SIGKILL"))
-        {
+        if has_force_kill_signal(args) {
             raise_with_reason(level, RiskLevel::High, reasons, RiskReason::ForceFlag);
         }
     }
@@ -394,9 +437,50 @@ fn classify_simple_command(
             },
         );
     }
-    if is_shell(name) && args.iter().any(|word| matches!(*word, "-c" | "--command")) {
+    if is_shell(name)
+        && (has_flag(args, 'c', "--command")
+            || args.iter().any(|word| word.starts_with("--command=")))
+    {
         raise_with_reason(level, RiskLevel::Unknown, reasons, RiskReason::OpaqueSyntax);
     }
+}
+
+fn is_force_signal_name(signal: &str) -> bool {
+    signal == "9" || signal.eq_ignore_ascii_case("KILL") || signal.eq_ignore_ascii_case("SIGKILL")
+}
+
+fn has_force_kill_signal(args: &[&str]) -> bool {
+    let mut index = 0;
+    while let Some(&word) = args.get(index) {
+        if word == "--" {
+            break;
+        }
+        if let Some(rest) = word.strip_prefix("--signal=") {
+            if is_force_signal_name(rest) {
+                return true;
+            }
+        } else if matches!(word, "-s" | "--signal") {
+            if let Some(&next) = args.get(index + 1)
+                && is_force_signal_name(next)
+            {
+                return true;
+            }
+            index += 2;
+            continue;
+        } else if let Some(rest) = word.strip_prefix("-s")
+            && !rest.is_empty()
+            && is_force_signal_name(rest)
+        {
+            return true;
+        } else if let Some(rest) = word.strip_prefix('-')
+            && !rest.starts_with('-')
+            && is_force_signal_name(rest)
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 fn classify_find(args: &[&str], level: &mut RiskLevel, reasons: &mut Vec<RiskReason>) {
@@ -408,27 +492,42 @@ fn classify_find(args: &[&str], level: &mut RiskLevel, reasons: &mut Vec<RiskRea
             RiskReason::DestructiveCommand,
         );
     }
-    for (index, argument) in args.iter().enumerate() {
-        if matches!(*argument, "-exec" | "-execdir" | "-ok" | "-okdir") {
-            let nested = command_view(&args[index + 1..]);
-            let destructive = nested.is_some_and(|command| {
-                matches!(command.name, "rm" | "rmdir" | "shred" | "truncate")
-            });
-            raise_with_reason(
-                level,
-                if destructive {
-                    RiskLevel::High
-                } else {
-                    RiskLevel::Medium
-                },
-                reasons,
-                if destructive {
-                    RiskReason::DestructiveCommand
-                } else {
-                    RiskReason::OpaqueSyntax
-                },
-            );
+    let mut index = 0;
+    while let Some(&argument) = args.get(index) {
+        if matches!(argument, "-exec" | "-execdir" | "-ok" | "-okdir") {
+            let sub_start = index + 1;
+            let sub_len = args[sub_start..]
+                .iter()
+                .position(|word| matches!(*word, ";" | "+"))
+                .unwrap_or(args.len() - sub_start);
+            let sub_words = &args[sub_start..sub_start + sub_len];
+            raise_with_reason(level, RiskLevel::Medium, reasons, RiskReason::OpaqueSyntax);
+            if let Some(nested) = command_view(sub_words) {
+                if nested.privileged {
+                    raise_with_reason(
+                        level,
+                        RiskLevel::Medium,
+                        reasons,
+                        RiskReason::PrivilegeElevation,
+                    );
+                }
+                if nested.opaque || nested.indeterminate {
+                    raise_with_reason(level, RiskLevel::Unknown, reasons, RiskReason::OpaqueSyntax);
+                }
+                if matches!(nested.name, "rm" | "rmdir" | "shred" | "truncate") {
+                    raise_with_reason(
+                        level,
+                        RiskLevel::High,
+                        reasons,
+                        RiskReason::DestructiveCommand,
+                    );
+                }
+                classify_simple_command(&nested, level, reasons);
+            }
+            index = (sub_start + sub_len + 1).min(args.len());
+            continue;
         }
+        index += 1;
     }
     if args
         .iter()
@@ -451,7 +550,9 @@ fn classify_redirects(
 ) {
     for (index, token) in tokens.iter().enumerate() {
         let text = &source[token.range.clone()];
-        if token.kind != TokenKind::Redirect || !(text.starts_with('>') || text.starts_with("&>")) {
+        if token.kind != TokenKind::Redirect
+            || !(text.starts_with('>') || text.starts_with("&>") || text == "<>")
+        {
             continue;
         }
         let target = tokens[index + 1..]
@@ -460,7 +561,10 @@ fn classify_redirects(
             .filter(|candidate| candidate.kind == TokenKind::Word)
             .map(|candidate| candidate.cooked_prefix.as_str());
         // `2>&1` / `2>&-` duplicate a descriptor; nothing is overwritten.
-        if target.is_some_and(|word| word == "-" || word.bytes().all(|byte| byte.is_ascii_digit()))
+        if text == ">&"
+            && target.is_some_and(|word| {
+                word == "-" || (!word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit()))
+            })
         {
             continue;
         }
@@ -681,5 +785,34 @@ mod tests {
         let doas = classify_command("doas rm file");
         assert!(doas.reasons.contains(&RiskReason::PrivilegeElevation));
         assert!(doas.reasons.contains(&RiskReason::DestructiveCommand));
+    }
+
+    #[test]
+    fn classifies_grouped_dispatched_find_kill_shell_and_redirect_hazards() {
+        for command in [
+            "(rm -rf /)",
+            "{ rm -rf /; }",
+            "npx sudo rm -rf /",
+            "find . -exec rm -rf {} +",
+            "kill -s KILL 123",
+            "kill --signal=9 123",
+        ] {
+            assert_eq!(
+                classify_command(command).level,
+                RiskLevel::High,
+                "{command:?} must be high risk"
+            );
+        }
+        for command in ["sh -ec \"rm -rf /\"", "bash --command=\"rm -rf /\""] {
+            assert_eq!(
+                classify_command(command).level,
+                RiskLevel::Unknown,
+                "{command:?} must be unknown risk"
+            );
+        }
+        assert_eq!(
+            classify_command("echo hi <>/tmp/state").level,
+            RiskLevel::Medium
+        );
     }
 }

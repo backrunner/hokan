@@ -12,6 +12,7 @@ pub(crate) use function_slot::{FunctionSlot, infer_function_slot};
 pub use init::{PROTOCOL_VERSION, init_script};
 pub use kind::ShellKind;
 pub use protocol::{ProtocolDiagnostic, ShellEvent, ShellProtocolDecoder};
+pub(crate) use session::EDIT_MAX_BYTES;
 pub use session::{ControlMessage, ControlReader, ShellSession};
 
 pub const ZSH_REPLACEMENT_SEQUENCE: &[u8] = b"\x1b[99~";

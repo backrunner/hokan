@@ -207,10 +207,11 @@ fn real_session_keeps_overlay_and_terminal_lifecycle_stable() {
     terminal.wait_for_bytes_since(suspend_start, DISABLE_BRACKETED_PASTE);
     wait_until_stopped(pid);
     let continue_start = terminal.transcript.len();
+    let cpr_before_resume = terminal.cpr_replies;
     signal::kill(Pid::from_raw(pid), Signal::SIGCONT).expect("continue hokan");
     terminal.wait_for_bytes_since(continue_start, ENABLE_BRACKETED_PASTE);
     terminal.wait_for_screen("HK> ls");
-    terminal.wait_for_cpr_replies(1);
+    terminal.wait_for_cpr_replies(cpr_before_resume + 1);
 
     terminal.write(b"\x03");
     terminal.settle(Duration::from_millis(100));
@@ -484,13 +485,15 @@ fn background_output_cannot_scroll_painted_overlay_into_scrollback() {
     terminal.wait_for_screen("HK> ");
     terminal.wait_for_sync_replies(1);
     // Seed history so typing `seq` offers candidates and paints the box.
+    let seq_start = terminal.transcript.len();
     terminal.write(b"seq 1 5\r");
     terminal.wait_for_screen("HK> seq 1 5");
-    terminal.wait_for_screen("HK> ");
+    terminal.wait_for_bytes_since(seq_start, b"HK> ");
 
     // A background job that prints a full screen one second from now.
+    let job_start = terminal.transcript.len();
     terminal.write(b"{ sleep 1; seq 100 140 } &\r");
-    terminal.wait_for_screen("HK> ");
+    terminal.wait_for_bytes_since(job_start, b"HK> ");
 
     // Open the overlay before the job fires.
     terminal.write(b"seq");
@@ -545,12 +548,14 @@ fn small_background_output_leaves_no_overlay_residue() {
     // Fill the screen so the next prompt — and the overlay under it — sits
     // at the bottom, where even a small burst scrolls the box's top rows
     // into scrollback.
+    let seq_start = terminal.transcript.len();
     terminal.write(b"seq 1 20\r");
     terminal.wait_for_screen("HK> seq 1 20");
-    terminal.wait_for_screen("HK> ");
+    terminal.wait_for_bytes_since(seq_start, b"HK> ");
 
+    let job_start = terminal.transcript.len();
     terminal.write(b"{ sleep 1; seq 200 225 } &\r");
-    terminal.wait_for_screen("HK> ");
+    terminal.wait_for_bytes_since(job_start, b"HK> ");
     terminal.write(b"seq");
     terminal.wait_for_clean_overlay("seq");
 

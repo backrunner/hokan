@@ -20,20 +20,22 @@ pub fn parse_history(shell: ShellKind, bytes: &[u8]) -> Vec<ImportedHistory> {
 
 #[must_use]
 pub fn default_history_path(shell: ShellKind) -> Option<PathBuf> {
-    let home = env::var_os("HOME").map(PathBuf::from)?;
+    let home = env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)?;
+    let shell_histfile = (ShellKind::detect().ok() == Some(shell))
+        .then(|| {
+            env::var_os("HISTFILE")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .flatten();
     match shell {
-        ShellKind::Zsh => Some(
-            env::var_os("HISTFILE")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".zsh_history")),
-        ),
-        ShellKind::Bash => Some(
-            env::var_os("HISTFILE")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".bash_history")),
-        ),
+        ShellKind::Zsh => Some(shell_histfile.unwrap_or_else(|| home.join(".zsh_history"))),
+        ShellKind::Bash => Some(shell_histfile.unwrap_or_else(|| home.join(".bash_history"))),
         ShellKind::Fish => Some(
             env::var_os("XDG_DATA_HOME")
+                .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".local/share"))
                 .join("fish/fish_history"),
@@ -44,36 +46,64 @@ pub fn default_history_path(shell: ShellKind) -> Option<PathBuf> {
 fn parse_zsh(text: &str) -> Vec<ImportedHistory> {
     let mut entries = Vec::new();
     let mut current: Option<ImportedHistory> = None;
+    let mut continuing = false;
     for line in text.lines() {
+        if continuing {
+            if let Some(entry) = current.as_mut() {
+                entry.command.push('\n');
+                entry.command.push_str(line);
+            }
+            continuing = ends_with_unescaped_backslash(line);
+            continue;
+        }
         if let Some(rest) = line.strip_prefix(": ")
             && let Some((metadata, command)) = rest.split_once(';')
+            && let Some(timestamp) = parse_zsh_metadata(metadata)
         {
             if let Some(entry) = current.take() {
                 entries.push(entry);
             }
-            let timestamp = metadata
-                .split(':')
-                .next()
-                .and_then(|value| value.parse::<i64>().ok())
-                .map(|seconds| seconds.saturating_mul(1_000));
+            continuing = ends_with_unescaped_backslash(command);
             current = Some(ImportedHistory {
                 command: command.to_owned(),
-                timestamp_ms: timestamp,
+                timestamp_ms: Some(timestamp),
             });
-        } else if let Some(entry) = current.as_mut() {
-            entry.command.push('\n');
-            entry.command.push_str(line);
-        } else if !line.trim().is_empty() {
-            entries.push(ImportedHistory {
-                command: line.to_owned(),
-                timestamp_ms: None,
-            });
+        } else {
+            if let Some(entry) = current.take() {
+                entries.push(entry);
+            }
+            if !line.trim().is_empty() {
+                continuing = ends_with_unescaped_backslash(line);
+                current = Some(ImportedHistory {
+                    command: line.to_owned(),
+                    timestamp_ms: None,
+                });
+            }
         }
     }
     if let Some(entry) = current {
         entries.push(entry);
     }
     entries
+}
+
+fn parse_zsh_metadata(metadata: &str) -> Option<i64> {
+    let (seconds, duration) = metadata.split_once(':')?;
+    if seconds.is_empty()
+        || duration.is_empty()
+        || !seconds.bytes().all(|byte| byte.is_ascii_digit())
+        || !duration.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    seconds
+        .parse::<i64>()
+        .ok()
+        .map(|value| value.saturating_mul(1_000))
+}
+
+fn ends_with_unescaped_backslash(line: &str) -> bool {
+    line.bytes().rev().take_while(|&byte| byte == b'\\').count() % 2 == 1
 }
 
 fn parse_bash(text: &str) -> Vec<ImportedHistory> {
@@ -161,5 +191,20 @@ mod tests {
                 timestamp_ms: Some(100_000)
             }
         );
+    }
+
+    #[test]
+    fn zsh_parser_handles_mixed_plain_multiline_and_colon_commands() {
+        let entries = parse_history(
+            ShellKind::Zsh,
+            b": 100:0;echo one \\\ntwo\nplain cmd\n: foo; bar\n",
+        );
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].command, "echo one \\\ntwo");
+        assert_eq!(entries[0].timestamp_ms, Some(100_000));
+        assert_eq!(entries[1].command, "plain cmd");
+        assert_eq!(entries[1].timestamp_ms, None);
+        assert_eq!(entries[2].command, ": foo; bar");
+        assert_eq!(entries[2].timestamp_ms, None);
     }
 }

@@ -176,9 +176,14 @@ pub(in crate::providers::command_help) fn parse_flag_line(
             break;
         }
         flags.push(token.to_owned());
-        rest = rest[token_len..].trim_start();
-        if rest.starts_with(',') || rest.starts_with('|') {
-            rest = rest[1..].trim_start();
+        let after_token = &rest[token_len..];
+        rest = after_token.trim_start();
+        if let Some(after_sep) = rest.strip_prefix(',').or_else(|| rest.strip_prefix('|')) {
+            rest = after_sep.trim_start();
+            continue;
+        }
+        if let Some(next_flag) = skip_flag_placeholder_before_separator(after_token) {
+            rest = next_flag;
             continue;
         }
         break;
@@ -187,6 +192,30 @@ pub(in crate::providers::command_help) fn parse_flag_line(
         return None;
     }
     Some((flags, rest.to_owned()))
+}
+
+fn skip_flag_placeholder_before_separator(after_token: &str) -> Option<&str> {
+    if after_token.starts_with('\t') || after_token.starts_with("  ") {
+        return None;
+    }
+    let trimmed = after_token.strip_prefix(' ').unwrap_or(after_token);
+    let end = trimmed
+        .find(|character: char| matches!(character, ',' | '|') || character.is_whitespace())?;
+    if end == 0 {
+        return None;
+    }
+    let tail = trimmed[end..].trim_start();
+    let after_sep = tail.strip_prefix(',').or_else(|| tail.strip_prefix('|'))?;
+    let next = after_sep.trim_start();
+    if !next.starts_with('-') {
+        return None;
+    }
+    let next_len = next
+        .chars()
+        .take_while(|character| character.is_ascii_alphanumeric() || *character == '-')
+        .map(char::len_utf8)
+        .sum::<usize>();
+    is_flag_token(&next[..next_len]).then_some(next)
 }
 
 pub(in crate::providers::command_help) fn is_flag_token(token: &str) -> bool {

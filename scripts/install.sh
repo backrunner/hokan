@@ -127,6 +127,9 @@ while :; do
   esac
 done
 [ -n "$state_dir" ] || fail 'the filesystem root cannot be used as a private state directory'
+case "/$state_dir/" in
+  */../*) fail 'HOKAN_STATE_DIR and XDG_STATE_HOME must not contain .. segments' ;;
+esac
 
 # Resolve the rc file the same way `hokan install` does — including one
 # symlink level, since the binary canonicalizes the target and dotfiles
@@ -289,7 +292,7 @@ case "$version_output" in
   *) fail "downloaded binary reported an unexpected version: $version_output" ;;
 esac
 
-mkdir -p "$install_dir" "$man_dir"
+(umask 022; mkdir -p "$install_dir" "$man_dir")
 destination_binary=$install_dir/hokan
 destination_man_page=$man_dir/hokan.1
 [ ! -L "$destination_binary" ] || fail "$destination_binary is a symbolic link"

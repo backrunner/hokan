@@ -128,6 +128,12 @@ impl RenderBoundaryDecoder {
         self.candidate_passthrough = false;
     }
 
+    pub fn reset_if_desynchronized(&mut self) {
+        if self.scanner.is_desynchronized() {
+            self.reset_at_trusted_boundary();
+        }
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) -> DecodedChildOutput {
         let mut decoded = DecodedChildOutput::default();
         for &byte in bytes {
@@ -162,7 +168,19 @@ impl RenderBoundaryDecoder {
         self.candidate.push(byte);
         let prefix_len = self.candidate.len().min(MARKER_PREFIX.len());
         if self.candidate[..prefix_len] != MARKER_PREFIX[..prefix_len] {
-            self.flush_candidate(decoded);
+            if byte == 0x1b && self.candidate.len() > 1 {
+                self.candidate.pop();
+                self.flush_candidate(decoded);
+                if self.scanner.is_safe() || self.scanner.is_desynchronized() {
+                    self.candidate_passthrough = self.scanner.is_desynchronized();
+                    self.candidate.push(byte);
+                } else {
+                    decoded.passthrough.push(byte);
+                    self.scanner.feed(std::slice::from_ref(&byte));
+                }
+            } else {
+                self.flush_candidate(decoded);
+            }
             return;
         }
 
@@ -500,5 +518,29 @@ mod tests {
         let rest = decoder.feed(&marker[split..]);
         assert_eq!(rest.passthrough, marker[split..]);
         assert!(rest.boundaries.is_empty());
+    }
+
+    #[test]
+    fn desynchronized_double_escape_restarts_marker_detection() {
+        let marker = encode_marker(
+            &token(),
+            RenderBoundaryEvent::PromptRendered {
+                boundary_id: BoundaryId::new(1),
+            },
+        );
+        let mut decoder = RenderBoundaryDecoder::new(token());
+        let mut bytes = vec![0xf5, 0x1b];
+        bytes.extend_from_slice(&marker);
+        let decoded = decoder.feed(&bytes);
+        assert_eq!(
+            decoded
+                .boundaries
+                .into_iter()
+                .map(|boundary| boundary.event)
+                .collect::<Vec<_>>(),
+            vec![RenderBoundaryEvent::PromptRendered {
+                boundary_id: BoundaryId::new(1)
+            }]
+        );
     }
 }

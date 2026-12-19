@@ -71,6 +71,10 @@ impl EditableBuffer {
                     self.sync = SyncQuality::Uncertain;
                     return Ok(MirrorOutcome::Uncertain);
                 };
+                if text.chars().any(char::is_control) {
+                    self.sync = SyncQuality::Uncertain;
+                    return Ok(MirrorOutcome::Uncertain);
+                }
                 self.text.insert_str(self.cursor, text);
                 self.cursor += text.len();
                 changed = true;

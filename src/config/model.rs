@@ -1,7 +1,7 @@
 use std::{
     fs,
     io::{ErrorKind, Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -150,6 +150,13 @@ impl Config {
                 "update.interval_secs must be 60..=86400".into(),
             ));
         }
+        if let Some(account_id) = self.ai.account_id.as_deref()
+            && super::validate_account_id(account_id).is_err()
+        {
+            return Err(crate::Error::Config(
+                "ai.account_id must be non-empty printable ASCII without whitespace".into(),
+            ));
+        }
         if self.ai.enabled {
             let provider = self.ai.provider.trim();
             if !provider.is_empty() && !AI_PROVIDER_SLUGS.contains(&provider) {
@@ -231,7 +238,7 @@ impl Config {
     pub(crate) fn lock_edit(path: &Path) -> crate::Result<fs::File> {
         use fs2::FileExt;
 
-        fs::create_dir_all(crate::local_file::parent(path)?)?;
+        create_owner_writable_dir(crate::local_file::parent(path)?)?;
         let lock = crate::local_file::open_lock(&crate::local_file::with_suffix(path, ".lock"))?;
         FileExt::lock_exclusive(&lock)?;
         Ok(lock)
@@ -263,7 +270,7 @@ impl Config {
     fn stage_write(&self, path: &Path) -> crate::Result<(tempfile::NamedTempFile, fs::File)> {
         self.validate()?;
         let parent = crate::local_file::parent(path)?;
-        fs::create_dir_all(parent)?;
+        create_owner_writable_dir(parent)?;
         let directory = fs::File::open(parent)?;
         let text = toml::to_string_pretty(self)
             .map_err(|error| crate::Error::Config(error.to_string()))?;
@@ -274,6 +281,13 @@ impl Config {
         temporary.as_file().sync_all()?;
         Ok((temporary, directory))
     }
+}
+
+fn create_owner_writable_dir(path: &Path) -> std::io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(path)
 }
 
 fn config_read_error(path: &Path, error: std::io::Error) -> crate::Error {

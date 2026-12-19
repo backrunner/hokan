@@ -239,8 +239,6 @@ fn update_failure(error: UpdateError) -> crate::Error {
 mod tests {
     use std::{fs, io::Cursor, path::Path};
 
-    use sha2::{Digest, Sha256};
-
     use super::*;
     use crate::update::test_support::{
         archive_asset, build_archive, json_reply, raw_reply, release_json, sha256sums_for,
@@ -288,11 +286,8 @@ mod tests {
     /// for a confirmed upgrade.
     fn serve_full_upgrade(version: &str, requests: usize) -> (String, std::thread::JoinHandle<()>) {
         let archive = build_archive(&format!("#!/bin/sh\necho hokan {version}\n"));
-        let sums = sha256sums_for(&[(
-            &format!("{:x}", Sha256::digest(&archive)),
-            &archive_asset(version),
-        )])
-        .into_bytes();
+        let sums =
+            sha256sums_for(&[(&crate::sha256_hex(&archive), &archive_asset(version))]).into_bytes();
         let signature = sign_checksums(&sums);
         let archive_name = archive_asset(version);
         let tag = format!("v{version}");
@@ -676,7 +671,7 @@ mod tests {
         let version = "9.9.9-beta.1";
         let archive = build_archive(&format!("#!/bin/sh\necho hokan {version}\n"));
         let name = archive_asset(version);
-        let sums = sha256sums_for(&[(&format!("{:x}", Sha256::digest(&archive)), &name)]);
+        let sums = sha256sums_for(&[(&crate::sha256_hex(&archive), &name)]);
         let signature = sign_checksums(sums.as_bytes());
         let tracks_beta = Channel::current() == Channel::Beta;
         let (base, join) = spawn_server(if tracks_beta { 4 } else { 1 }, move |path| {

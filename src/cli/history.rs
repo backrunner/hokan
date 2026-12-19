@@ -114,8 +114,7 @@ fn import(
             imported = imported.saturating_add(1);
             continue;
         }
-        pending_keys.insert(key, pending.len());
-        pending.push(HistoryEventV1 {
+        let event = HistoryEventV1 {
             event_id: None,
             timestamp_ms,
             command: entry.command,
@@ -125,7 +124,13 @@ fn import(
             imported: true,
             occurrences: 1,
             cwd_occurrences: None,
-        });
+        };
+        if HistoryStore::validate_event(&event).is_err() {
+            filtered = filtered.saturating_add(1);
+            continue;
+        }
+        pending_keys.insert(key, pending.len());
+        pending.push(event);
         imported = imported.saturating_add(1);
     }
     store.append_many(&pending)?;

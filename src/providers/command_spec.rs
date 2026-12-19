@@ -27,6 +27,14 @@ impl CandidateProvider for CommandSpecProvider {
     }
 
     fn applies(&self, context: &CompletionContext) -> bool {
+        if !context
+            .parsed
+            .command_range
+            .as_ref()
+            .is_some_and(|range| context.buffer.cursor >= range.start)
+        {
+            return false;
+        }
         context.command().is_some_and(|command| {
             (self.specs.get(command).is_some()
                 && command_available(context, command, &self.commands))
@@ -39,6 +47,14 @@ impl CandidateProvider for CommandSpecProvider {
     }
 
     fn complete(&self, context: &CompletionContext) -> ProviderOutput {
+        if !context
+            .parsed
+            .command_range
+            .as_ref()
+            .is_some_and(|range| context.buffer.cursor >= range.start)
+        {
+            return ProviderOutput::default();
+        }
         let Some(command_name) = context.command() else {
             return ProviderOutput::default();
         };
@@ -295,7 +311,8 @@ fn active_edit_range(context: &CompletionContext) -> std::ops::Range<usize> {
         .parsed
         .command_range
         .as_ref()
-        .map_or(context.buffer.cursor, |range| range.start);
+        .map_or(context.buffer.cursor, |range| range.start)
+        .min(context.buffer.cursor);
     let replacement_contains_cursor = context.parsed.replacement.start >= start
         && context.parsed.replacement.start <= context.buffer.cursor
         && context.buffer.cursor <= context.parsed.replacement.end;
@@ -312,7 +329,8 @@ fn effective_text(context: &CompletionContext) -> &str {
         .parsed
         .command_range
         .as_ref()
-        .map_or(context.buffer.cursor, |range| range.start);
+        .map_or(context.buffer.cursor, |range| range.start)
+        .min(context.buffer.cursor);
     &context.buffer.text[start..context.buffer.cursor]
 }
 

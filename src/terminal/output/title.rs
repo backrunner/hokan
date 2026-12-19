@@ -198,7 +198,7 @@ fn format_vscode_cwd(path: &str, nonce: Option<&str>) -> String {
         !value.is_empty()
             && value
                 .bytes()
-                .all(|byte| byte > 0x20 && byte != b';' && byte != 0x7f)
+                .all(|byte| byte.is_ascii_graphic() && byte != b';')
     });
     match valid_nonce {
         Some(nonce) => format!("\x1b]633;P;Cwd={escaped};{nonce}\x07"),
@@ -207,11 +207,12 @@ fn format_vscode_cwd(path: &str, nonce: Option<&str>) -> String {
 }
 
 /// Escape property payloads according to VS Code's `deserializeVSCodeOscMessage`
-/// convention: control bytes (< 0x20) as `\xHH`, `\` as `\\`, `;` as `\x3b`.
+/// convention: control characters (C0, DEL, and C1) as `\xHH`, `\` as `\\`,
+/// `;` as `\x3b`.
 fn escape_vscode_osc_value(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
-        if (ch as u32) < 0x20 {
+        if ch.is_control() {
             use std::fmt::Write as _;
             let _ = write!(out, "\\x{:02x}", ch as u32);
         } else if ch == '\\' {
@@ -485,5 +486,18 @@ mod tests {
         let chinese = truncate_linux_comm("中".repeat(10).as_str()).expect("truncated");
         assert!(chinese.len() <= 15);
         assert_eq!(chinese, "中".repeat(5));
+    }
+
+    #[test]
+    fn vscode_osc_escapes_del_and_c1_and_rejects_non_ascii_nonces() {
+        assert_eq!(escape_vscode_osc_value("a\x7fb\u{009c}c"), "a\\x7fb\\x9cc");
+        assert_eq!(
+            format_vscode_cwd("/tmp/dir", Some("bad\u{009c}nonce")),
+            "\x1b]633;P;Cwd=/tmp/dir\x07"
+        );
+        assert_eq!(
+            format_vscode_cwd("/tmp/dir", Some("ok-nonce_1")),
+            "\x1b]633;P;Cwd=/tmp/dir;ok-nonce_1\x07"
+        );
     }
 }

@@ -28,7 +28,10 @@ impl TerminalSession {
             .expect("resize outer PTY");
         self.rows = rows;
         self.cols = cols;
-        self.terminal.screen_mut().set_size(rows, cols);
+        self.terminal.screen_mut().set_size(
+            std::num::NonZeroU16::new(rows).expect("non-zero rows"),
+            std::num::NonZeroU16::new(cols).expect("non-zero cols"),
+        );
     }
 
     pub(super) fn process_chunk(&mut self, chunk: &[u8]) {

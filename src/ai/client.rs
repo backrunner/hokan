@@ -202,12 +202,18 @@ impl AiClient {
         let body = send_and_read(builder.json(&request), cancel).await?;
         let response: AnthropicResponse =
             serde_json::from_slice(&body).map_err(|_| AiClientError::InvalidResponse)?;
-        let content = response
-            .content
-            .iter()
-            .find_map(|block| block.text.as_deref())
-            .ok_or(AiClientError::InvalidResponse)?;
-        crate::ai::parse_ai_commands(content).map_err(|_| AiClientError::InvalidResponse)
+        let mut content = String::new();
+        for block in response.content {
+            if (block.kind.is_empty() || block.kind == "text")
+                && let Some(text) = block.text
+            {
+                content.push_str(&text);
+            }
+        }
+        if content.is_empty() {
+            return Err(AiClientError::InvalidResponse);
+        }
+        crate::ai::parse_ai_commands(&content).map_err(|_| AiClientError::InvalidResponse)
     }
 
     /// Resolves the bearer credential for one request, dispatched on
@@ -258,7 +264,7 @@ impl AiClient {
         }
     }
 
-    fn provider_slug(&self) -> &str {
+    pub(crate) fn provider_slug(&self) -> &str {
         self.config.provider.trim()
     }
 
@@ -319,9 +325,9 @@ impl AiClient {
                 Ok(current.ok().flatten().unwrap_or(refreshed))
             }
             // The refresh token was revoked (`invalid_grant` arrives as a
-            // 400): every following request would pay a doomed refresh round
-            // trip, so fail fast and send the user back to `hokan ai setup`.
-            Err(OAuthError::ServerRejected(400)) | Err(OAuthError::Denied) => {
+            // 400 or 401): every following request would pay a doomed refresh
+            // round trip, so fail fast and send the user back to `hokan ai setup`.
+            Err(OAuthError::ServerRejected(400 | 401)) | Err(OAuthError::Denied) => {
                 match read_credential(&self.credential_path(), self.provider_slug()) {
                     Ok(ProviderCredential::OAuth(current))
                         if !same_oauth_tokens(&current, &tokens) =>
@@ -478,6 +484,8 @@ struct AnthropicResponse {
 
 #[derive(Deserialize)]
 struct AnthropicContentBlock {
+    #[serde(default, rename = "type")]
+    kind: String,
     #[serde(default)]
     text: Option<String>,
 }

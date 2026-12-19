@@ -71,10 +71,16 @@ impl CheckCache {
     /// Loads the cache file; a missing, unreadable, or corrupt file is
     /// simply absent (treated as stale by callers).
     pub(crate) fn load(path: &Path) -> Option<Self> {
+        Self::load_with_mtime(path).map(|(cache, _)| cache)
+    }
+
+    fn load_with_mtime(path: &Path) -> Option<(Self, SystemTime)> {
         let file = super::local_io::read_file(path).ok()?;
-        if file.metadata().ok()?.len() > CACHE_MAX_BYTES {
+        let metadata = file.metadata().ok()?;
+        if metadata.len() > CACHE_MAX_BYTES {
             return None;
         }
+        let mtime = metadata.modified().ok()?;
         let mut text = String::new();
         file.take(CACHE_MAX_BYTES + 1)
             .read_to_string(&mut text)
@@ -82,7 +88,8 @@ impl CheckCache {
         if text.len() as u64 > CACHE_MAX_BYTES {
             return None;
         }
-        serde_json::from_str(&text).ok()
+        let cache = serde_json::from_str(&text).ok()?;
+        Some((cache, mtime))
     }
 
     /// Freshness against an explicit `now` so tests control the clock.
@@ -103,10 +110,7 @@ impl CheckCache {
 
     /// Loads the cache only when it is still within `ttl`.
     pub(crate) fn read_fresh(path: &Path, ttl: Duration) -> Option<Self> {
-        let mtime = fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .ok()?;
-        let cache = Self::load(path)?;
+        let (cache, mtime) = Self::load_with_mtime(path)?;
         cache
             .is_fresh(mtime, ttl, SystemTime::now())
             .then_some(cache)

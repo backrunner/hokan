@@ -26,7 +26,7 @@ use tempfile::TempDir;
 use super::{ProtocolDiagnostic, ShellEvent, ShellKind, ShellProtocolDecoder, init_script};
 use crate::terminal::{SessionToken, render_boundary::marker_checksum};
 
-const EDIT_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const EDIT_MAX_BYTES: usize = 64 * 1024;
 const EDIT_PAYLOAD_MAX_BYTES: usize = EDIT_MAX_BYTES + 32;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -226,6 +226,7 @@ impl ShellSession {
         let zdotdir = self.directory.path().join("zsh");
         fs::create_dir(&zdotdir)?;
         let original = env::var_os("ZDOTDIR")
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .or_else(home_directory)
             .ok_or_else(|| crate::Error::Shell("cannot locate the zsh config directory".into()))?;
@@ -270,18 +271,33 @@ impl ShellSession {
     ) -> crate::Result<()> {
         let rc_path = self.directory.path().join("bashrc");
         let mut script = String::new();
-        if source_user_config
-            && let Some(original) = env::var_os("HOKAN_BASH_STARTUP_FILE")
+        if source_user_config {
+            if let Some(override_file) = env::var_os("HOKAN_BASH_STARTUP_FILE")
+                .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
-                .or_else(|| home_directory().map(|home| home.join(".bashrc")))
-        {
-            script.push_str(&source_if_readable(&original, "source"));
+            {
+                script.push_str(&source_if_readable(&override_file, "source"));
+            } else if login {
+                // GNU Bash ignores `--rcfile` when `--login` is passed, so
+                // emulate login startup inside the wrapper rcfile before
+                // sourcing Hokan's hooks.
+                script.push_str(&source_if_readable(Path::new("/etc/profile"), "source"));
+                if let Some(home) = home_directory() {
+                    let bash_profile = quote_posix_path(&home.join(".bash_profile"));
+                    let bash_login = quote_posix_path(&home.join(".bash_login"));
+                    let profile = quote_posix_path(&home.join(".profile"));
+                    script.push_str(&format!(
+                        "if [ -r {bash_profile} ]; then\n  source {bash_profile}\n\
+                         elif [ -r {bash_login} ]; then\n  source {bash_login}\n\
+                         elif [ -r {profile} ]; then\n  source {profile}\nfi\n"
+                    ));
+                }
+            } else if let Some(home) = home_directory() {
+                script.push_str(&source_if_readable(&home.join(".bashrc"), "source"));
+            }
         }
         script.push_str(&source_if_readable(&self.init_path, "source"));
         write_private(&rc_path, script.as_bytes())?;
-        if login {
-            command.arg("--login");
-        }
         command.arg("--rcfile");
         command.arg(rc_path);
         command.arg("-i");
@@ -297,7 +313,7 @@ impl ShellSession {
         }
         command.arg("--interactive");
         command.arg("--init-command");
-        command.arg(format!("source {}", quote_posix_path(&self.init_path)));
+        command.arg(format!("source {}", quote_fish_path(&self.init_path)));
     }
 
     pub fn take_edit_from_environment(session: &str) -> crate::Result<String> {
@@ -500,7 +516,9 @@ fn private_session_directory(session: &str) -> crate::Result<PathBuf> {
 }
 
 fn home_directory() -> Option<PathBuf> {
-    env::var_os("HOME").map(PathBuf::from)
+    env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 fn zsh_environment_loader(original: &Path, wrapper: &Path, source_user_config: bool) -> String {
@@ -557,6 +575,11 @@ fn source_if_readable(path: &Path, command: &str) -> String {
 fn quote_posix_path(path: &Path) -> String {
     let value = path.to_string_lossy();
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn quote_fish_path(path: &Path) -> String {
+    let value = path.to_string_lossy();
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {

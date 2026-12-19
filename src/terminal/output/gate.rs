@@ -60,11 +60,10 @@ impl<W: Write> OutputActor<W> {
         self.readiness = RenderReadiness::AwaitingPromptMarker { boundary_id };
         // The control-channel PROMPT is the trusted anchor: heal any scanner
         // desynchronization (an overlong/invalid sequence from a crashed TUI)
-        // and drop the decoder's withheld partial marker unconditionally —
-        // not just when the prompt marker was observed, since the desync case
-        // is exactly the one where no marker can be observed anymore.
-        self.scanner.reset_at_trusted_boundary();
-        self.decoder.reset_at_trusted_boundary();
+        // without discarding a healthy in-flight escape/UTF-8 sequence or
+        // split prompt marker when the control FIFO beats the PTY stream.
+        self.scanner.reset_if_desynchronized();
+        self.decoder.reset_if_desynchronized();
         Ok(())
     }
 

@@ -24,6 +24,9 @@ fn main() -> ExitCode {
             }
         },
         Err(error) => {
+            if !output.is_empty() {
+                let _ = hokan::terminal::write_process_output(&output);
+            }
             eprintln!("hokan: {error}");
             ExitCode::FAILURE
         }

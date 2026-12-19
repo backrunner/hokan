@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{GlobSet, GlobSetBuilder};
 
 use crate::{
     completion::{
@@ -420,7 +420,10 @@ impl ToolchainProvider {
                     || super::explicit_executable_path_position(context)))
             .then(|| CompletionPosition {
                 query: String::new(),
-                edit_prefix: format!("{raw_command} "),
+                edit_prefix: format!(
+                    "{} ",
+                    escape_for_shell(raw_command, QuoteContext::Unquoted, context.shell)
+                ),
                 excluded: BTreeSet::new(),
                 next_slot: None,
                 kind: ToolchainKind::Static {
@@ -1544,55 +1547,29 @@ fn load_cargo_project(start_manifest: &Path) -> Option<CargoProject> {
     let start_manifest = canonical_or(start_manifest.to_path_buf());
     let start_value = read_toml(&start_manifest)?;
     let start_root = start_manifest.parent()?.to_path_buf();
-    let workspace_manifest = cargo_declared_workspace(&start_value, &start_root)
-        .or_else(|| find_cargo_workspace_manifest(&start_manifest))
-        .unwrap_or_else(|| start_manifest.clone());
-    let workspace_value = if workspace_manifest == start_manifest {
-        start_value
+    let workspace_manifest = if start_value.get("workspace").is_some() {
+        start_manifest.clone()
     } else {
-        read_toml(&workspace_manifest)?
+        cargo_declared_workspace(&start_value, &start_root)
+            .or_else(|| find_cargo_workspace_manifest(&start_manifest))
+            .unwrap_or_else(|| start_manifest.clone())
     };
-    let workspace_root = workspace_manifest.parent()?.to_path_buf();
-    let workspace = workspace_value
-        .get("workspace")
-        .and_then(toml::Value::as_table);
-    let members = workspace
-        .and_then(|table| table.get("members"))
-        .and_then(toml::Value::as_array)
-        .map(|values| toml_string_array(values))
-        .unwrap_or_default();
-    let excludes = workspace
-        .and_then(|table| table.get("exclude"))
-        .and_then(toml::Value::as_array)
-        .map(|values| toml_string_array(values))
-        .unwrap_or_default();
-    let member_set = build_globset(&members);
-    let exclude_set = build_globset(&excludes);
-
-    let mut manifests = Vec::new();
-    if workspace_value.get("package").is_some() {
-        manifests.push(workspace_manifest.clone());
-    }
-    if !members.is_empty() {
-        for directory in walk_directories(&workspace_root) {
-            let manifest = directory.join("Cargo.toml");
-            if !manifest.is_file() {
-                continue;
-            }
-            let relative = slash_path(directory.strip_prefix(&workspace_root).ok()?);
-            if member_set
-                .as_ref()
-                .is_some_and(|set| set.is_match(&relative))
-                && !exclude_set
-                    .as_ref()
-                    .is_some_and(|set| set.is_match(&relative))
-            {
-                manifests.push(manifest);
-            }
-        }
-    } else if workspace_value.get("workspace").is_none() {
-        manifests.push(start_manifest);
-    }
+    let (workspace_manifest, workspace_value) = if workspace_manifest == start_manifest {
+        (workspace_manifest, start_value.clone())
+    } else if let Some(value) = read_toml(&workspace_manifest) {
+        (workspace_manifest, value)
+    } else {
+        (start_manifest.clone(), start_value.clone())
+    };
+    let mut manifests = cargo_workspace_manifests(&workspace_manifest, &workspace_value)?;
+    let (workspace_manifest, workspace_value) = if workspace_manifest != start_manifest
+        && !manifests.iter().any(|path| path == &start_manifest)
+    {
+        manifests = cargo_workspace_manifests(&start_manifest, &start_value)?;
+        (start_manifest, start_value)
+    } else {
+        (workspace_manifest, workspace_value)
+    };
     manifests.sort();
     manifests.dedup();
 
@@ -1621,6 +1598,54 @@ fn load_cargo_project(start_manifest: &Path) -> Option<CargoProject> {
         packages,
         profiles: profiles.into_iter().collect(),
     })
+}
+
+fn cargo_workspace_manifests(
+    workspace_manifest: &Path,
+    workspace_value: &toml::Value,
+) -> Option<Vec<PathBuf>> {
+    let workspace_root = workspace_manifest.parent()?.to_path_buf();
+    let workspace = workspace_value
+        .get("workspace")
+        .and_then(toml::Value::as_table);
+    let members = workspace
+        .and_then(|table| table.get("members"))
+        .and_then(toml::Value::as_array)
+        .map(|values| toml_string_array(values))
+        .unwrap_or_default();
+    let excludes = workspace
+        .and_then(|table| table.get("exclude"))
+        .and_then(toml::Value::as_array)
+        .map(|values| toml_string_array(values))
+        .unwrap_or_default();
+    let member_set = build_globset(&members);
+    let exclude_set = build_globset(&excludes);
+
+    let mut manifests = Vec::new();
+    if workspace_value.get("package").is_some() {
+        manifests.push(workspace_manifest.to_path_buf());
+    }
+    if !members.is_empty() {
+        for directory in walk_directories(&workspace_root) {
+            let manifest = directory.join("Cargo.toml");
+            if !manifest.is_file() {
+                continue;
+            }
+            let relative = slash_path(directory.strip_prefix(&workspace_root).ok()?);
+            if member_set
+                .as_ref()
+                .is_some_and(|set| set.is_match(&relative))
+                && !exclude_set
+                    .as_ref()
+                    .is_some_and(|set| set.is_match(&relative))
+            {
+                manifests.push(canonical_or(manifest));
+            }
+        }
+    } else if workspace_value.get("workspace").is_none() {
+        manifests.push(workspace_manifest.to_path_buf());
+    }
+    Some(manifests)
 }
 
 fn cargo_declared_workspace(value: &toml::Value, package_root: &Path) -> Option<PathBuf> {
@@ -1781,7 +1806,11 @@ fn build_globset(patterns: &[String]) -> Option<GlobSet> {
     let mut builder = GlobSetBuilder::new();
     let mut added = false;
     for pattern in patterns {
-        if let Ok(glob) = Glob::new(pattern.trim_end_matches('/')) {
+        let normalized = pattern.trim_start_matches("./").trim_end_matches('/');
+        if let Ok(glob) = globset::GlobBuilder::new(normalized)
+            .literal_separator(true)
+            .build()
+        {
             builder.add(glob);
             added = true;
         }
@@ -2092,8 +2121,12 @@ fn load_go_project(key: &Path) -> Option<GoProject> {
 
 fn parse_go_module_path(path: &Path) -> Option<String> {
     read_bounded_text(path)?.lines().find_map(|line| {
-        let line = line.trim();
-        let value = line.strip_prefix("module")?.trim();
+        let line = line.split_once("//").map_or(line, |(head, _)| head).trim();
+        let rest = line.strip_prefix("module")?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let value = rest.trim();
         (!value.is_empty()).then(|| trim_go_string(value).to_owned())
     })
 }

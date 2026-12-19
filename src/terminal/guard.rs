@@ -90,6 +90,30 @@ impl<W: Write> TerminalGuard<W> {
         self.write_child(bytes)
     }
 
+    pub fn write_synchronized_control(
+        &mut self,
+        bytes: &[u8],
+        synchronized: bool,
+    ) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if self.sync_ownership == SyncOwnership::External {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "external synchronized-output transaction is active",
+            ));
+        }
+        if synchronized {
+            self.sync_ownership = SyncOwnership::MayBeOpenByHokan;
+        }
+        let result = self.write_child(bytes);
+        if result.is_ok() && synchronized {
+            self.sync_ownership = SyncOwnership::None;
+        }
+        result
+    }
+
     pub fn set_bracketed_paste(&mut self, enabled: bool) -> io::Result<()> {
         self.write_control(if enabled {
             ENABLE_BRACKETED_PASTE

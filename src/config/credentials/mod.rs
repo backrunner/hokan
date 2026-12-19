@@ -15,8 +15,8 @@ use super::{AiAuth, AiConfig, model::AI_NO_AUTH_PROVIDER_SLUGS};
 use io::{lock_credential_store, write_credential_store};
 use store::{CredentialStore, ProviderEntry, read_credential_store, validate_credential};
 
-pub(crate) use store::validate_secret;
 pub use store::{CredentialError, OAuthTokens, ProviderCredential};
+pub(crate) use store::{validate_account_id, validate_secret};
 
 /// Slug under which a legacy v1 single-key file is migrated when a v2 write
 /// merges it into the per-provider store. The v1 format carries no provider
@@ -24,7 +24,10 @@ pub use store::{CredentialError, OAuthTokens, ProviderCredential};
 pub(super) const LEGACY_PROVIDER_SLUG: &str = "default";
 
 pub fn resolve_credential_path(config: &AiConfig, default_path: &Path) -> Option<PathBuf> {
-    let configured = config.api_key_file.as_ref()?;
+    let configured = config
+        .api_key_file
+        .as_ref()
+        .filter(|path| !path.as_os_str().is_empty())?;
     Some(if configured.is_absolute() {
         configured.clone()
     } else {

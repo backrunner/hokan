@@ -1,6 +1,6 @@
 use ratatui::layout::{Rect, Size};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use super::super::TerminalSize;
 
@@ -133,8 +133,8 @@ pub(super) fn status_lines(text: &str, width: usize, max_lines: usize) -> Vec<St
     lines
 }
 
-/// Display-width truncation: keeps whole characters and appends `…` when the
-/// text does not fit.
+/// Display-width truncation: keeps whole grapheme clusters and appends `…`
+/// when the text does not fit.
 pub(super) fn truncate_to_width(text: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
@@ -144,13 +144,13 @@ pub(super) fn truncate_to_width(text: &str, max_width: usize) -> String {
     }
     let mut output = String::new();
     let mut width = 0;
-    for character in text.chars() {
-        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-        if width + character_width >= max_width {
+    for grapheme in text.graphemes(true) {
+        let grapheme_width = UnicodeWidthStr::width(grapheme);
+        if width + grapheme_width >= max_width {
             break;
         }
-        width += character_width;
-        output.push(character);
+        width += grapheme_width;
+        output.push_str(grapheme);
     }
     output.push('…');
     output

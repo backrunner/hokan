@@ -67,6 +67,11 @@ impl NonblockingBatchReader {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     break ReadCycleState::DrainedToEagain;
                 }
+                Err(error)
+                    if error.raw_os_error() == Some(nix_compat::errno::Errno::EIO as i32) =>
+                {
+                    break ReadCycleState::Eof;
+                }
                 Err(error) => return Err(error),
             }
         };
@@ -178,5 +183,30 @@ mod tests {
                 .iter()
                 .all(|batch| batch.drain == DrainState::MoreInCurrentCycle)
         );
+    }
+
+    #[test]
+    fn eio_after_data_preserves_chunks_as_eof() {
+        struct DataThenEio(bool);
+        impl Read for DataThenEio {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if !self.0 {
+                    self.0 = true;
+                    buffer[..4].copy_from_slice(b"last");
+                    Ok(4)
+                } else {
+                    Err(io::Error::from_raw_os_error(
+                        nix_compat::errno::Errno::EIO as i32,
+                    ))
+                }
+            }
+        }
+        let mut reader = DataThenEio(false);
+        let outcome = NonblockingBatchReader::new(8, 64)
+            .read_cycle(&mut reader)
+            .expect("EIO should be treated as EOF");
+        assert_eq!(outcome.state, ReadCycleState::Eof);
+        assert_eq!(outcome.batches.len(), 1);
+        assert_eq!(outcome.batches[0].bytes, b"last");
     }
 }

@@ -203,7 +203,15 @@ impl ColorReplyFilter {
                 || byte == 0x1a
                 || !potential_color_body(body)
             {
+                let fresh_escape = byte == 0x1b && self.input.bytes.len() > 1;
+                if fresh_escape {
+                    self.input.bytes.pop();
+                }
                 self.release(&mut output);
+                if fresh_escape {
+                    self.input.bytes.push(byte);
+                    self.input.started = Some(now);
+                }
             } else if !stale && (self.input.owner.is_some() || self.queries.is_empty()) {
                 self.forward(&mut output);
             }
@@ -271,6 +279,8 @@ fn potential_color_body(body: &[u8]) -> bool {
     let Some(end) = body.iter().position(|byte| *byte == b';') else {
         return body.len() <= 2 && body.iter().all(u8::is_ascii_digit);
     };
+    let payload = &body[end + 1..];
+    let leading = payload.strip_suffix(&[0x1b]).unwrap_or(payload);
     matches!(
         &body[..end],
         b"4" | b"10"
@@ -284,9 +294,7 @@ fn potential_color_body(body: &[u8]) -> bool {
             | b"18"
             | b"19"
             | b"21"
-    ) && body[end + 1..]
-        .iter()
-        .all(|byte| byte.is_ascii_graphic() || *byte == 0x1b)
+    ) && leading.iter().all(u8::is_ascii_graphic)
 }
 
 fn color_keys(body: &[u8], query: bool) -> Vec<ColorKey> {

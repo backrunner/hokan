@@ -417,9 +417,8 @@ fn wrapper_kind(wrapper: &str) -> WrapperKind {
 
 fn wrapper_supported(wrapper: &str, shell: Option<crate::shell::ShellKind>) -> bool {
     match wrapper {
-        "not" | "and" | "or" => shell == Some(crate::shell::ShellKind::Fish),
-        "nocorrect" => shell == Some(crate::shell::ShellKind::Zsh),
-        "noglob" => shell.is_none_or(|shell| shell == crate::shell::ShellKind::Zsh),
+        "not" | "and" | "or" => shell.is_none_or(|shell| shell == crate::shell::ShellKind::Fish),
+        "nocorrect" | "noglob" => shell.is_none_or(|shell| shell == crate::shell::ShellKind::Zsh),
         "!" => shell.is_none_or(|shell| shell != crate::shell::ShellKind::Fish),
         _ => true,
     }
@@ -631,23 +630,13 @@ pub(crate) fn wrapper_environment_changes_for_shell<'a>(
                     index += consumed;
                     continue;
                 }
-                if env_clears_environment(word) {
-                    changes.push(EnvironmentChange::Clear);
-                    index += 1;
-                    continue;
-                }
-            } else if wrapper == "exec" && exec_clears_environment(word) {
-                changes.push(EnvironmentChange::Clear);
-                index += 1;
-                continue;
-            }
-            if wrapper == "env"
-                && matches!(
+                if matches!(
                     word.split_once('=').map_or(word, |(flag, _)| flag),
                     "-S" | "--split-string"
-                )
-            {
-                return changes;
+                ) || word.starts_with("-S")
+                {
+                    return changes;
+                }
             }
             if option_takes_value(wrapper, word) {
                 index += if option_has_attached_value(wrapper, word) {
@@ -655,6 +644,16 @@ pub(crate) fn wrapper_environment_changes_for_shell<'a>(
                 } else {
                     2
                 };
+                continue;
+            }
+            if wrapper == "env" && env_clears_environment(word) {
+                changes.push(EnvironmentChange::Clear);
+                index += 1;
+                continue;
+            }
+            if wrapper == "exec" && exec_clears_environment(word) {
+                changes.push(EnvironmentChange::Clear);
+                index += 1;
                 continue;
             }
             if option_without_value(wrapper, word) {
@@ -710,16 +709,20 @@ fn env_unset_name<'a>(
 }
 
 fn env_clears_environment(word: &str) -> bool {
-    let option = word.split_once('=').map_or(word, |(name, _)| name);
-    option == "--ignore-environment"
-        || option
-            .strip_prefix('-')
-            .is_some_and(|flags| !flags.starts_with('-') && flags.contains('i'))
+    word == "--ignore-environment"
+        || word.strip_prefix('-').is_some_and(|flags| {
+            !flags.is_empty()
+                && flags.contains('i')
+                && flags.chars().all(|flag| matches!(flag, 'i' | '0' | 'v'))
+        })
 }
 
 fn exec_clears_environment(word: &str) -> bool {
-    word.strip_prefix('-')
-        .is_some_and(|flags| !flags.starts_with('-') && flags.contains('c'))
+    word.strip_prefix('-').is_some_and(|flags| {
+        !flags.is_empty()
+            && flags.contains('c')
+            && flags.chars().all(|flag| matches!(flag, 'c' | 'l'))
+    })
 }
 
 fn wrapper_working_directories_impl<'a>(
@@ -1136,9 +1139,9 @@ fn lex(text: &str) -> Vec<Token> {
             );
             continue;
         }
-        if bytes[index].is_ascii_whitespace() {
+        if matches!(bytes[index], b' ' | b'\t' | b'\x0c') {
             index += 1;
-            while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b'\x0c') {
                 index += 1;
             }
             push_token(
@@ -1181,7 +1184,13 @@ fn lex(text: &str) -> Vec<Token> {
                 (Some(TokenKind::Redirect), 2)
             }
             [b'<', ..] | [b'>', ..] => (Some(TokenKind::Redirect), 1),
-            [b'#', ..] => (Some(TokenKind::Comment), bytes.len() - index),
+            [b'#', ..] => {
+                let len = bytes[index..]
+                    .iter()
+                    .position(|byte| matches!(byte, b'\n' | b'\r'))
+                    .unwrap_or(bytes.len() - index);
+                (Some(TokenKind::Comment), len)
+            }
             _ => (None, 0),
         };
         if let Some(kind) = kind {
@@ -1197,6 +1206,7 @@ fn lex(text: &str) -> Vec<Token> {
         }
 
         let mut quote = QuoteContext::Unquoted;
+        let mut ansi_c_single = false;
         let mut token_quote = QuoteContext::Unquoted;
         while index < bytes.len() {
             let byte = bytes[index];
@@ -1204,10 +1214,19 @@ fn lex(text: &str) -> Vec<Token> {
                 QuoteContext::Unquoted => match byte {
                     b'\'' => {
                         quote = QuoteContext::Single;
+                        ansi_c_single = false;
                         if token_quote != QuoteContext::Opaque {
                             token_quote = QuoteContext::Single;
                         }
                         index += 1;
+                    }
+                    b'$' if bytes.get(index + 1) == Some(&b'\'') => {
+                        quote = QuoteContext::Single;
+                        ansi_c_single = true;
+                        if token_quote != QuoteContext::Opaque {
+                            token_quote = QuoteContext::Single;
+                        }
+                        index += 2;
                     }
                     b'"' => {
                         quote = QuoteContext::Double;
@@ -1216,7 +1235,7 @@ fn lex(text: &str) -> Vec<Token> {
                         }
                         index += 1;
                     }
-                    b'\\' => index = (index + 2).min(bytes.len()),
+                    b'\\' => index = advance_escaped(bytes, index),
                     b'$' if bytes.get(index + 1) == Some(&b'(') => {
                         index = consume_opaque(bytes, index + 2);
                         token_quote = QuoteContext::Opaque;
@@ -1233,9 +1252,14 @@ fn lex(text: &str) -> Vec<Token> {
                     _ => index += utf8_width_at(bytes, index),
                 },
                 QuoteContext::Single => {
-                    index += utf8_width_at(bytes, index);
-                    if byte == b'\'' {
-                        quote = QuoteContext::Unquoted;
+                    if ansi_c_single && byte == b'\\' {
+                        index = advance_escaped(bytes, index);
+                    } else {
+                        index += utf8_width_at(bytes, index);
+                        if byte == b'\'' {
+                            quote = QuoteContext::Unquoted;
+                            ansi_c_single = false;
+                        }
                     }
                 }
                 QuoteContext::Double => match byte {
@@ -1243,7 +1267,7 @@ fn lex(text: &str) -> Vec<Token> {
                         quote = QuoteContext::Unquoted;
                         index += 1;
                     }
-                    b'\\' => index = (index + 2).min(bytes.len()),
+                    b'\\' => index = advance_escaped(bytes, index),
                     b'$' if bytes.get(index + 1) == Some(&b'(') => {
                         index = consume_opaque(bytes, index + 2);
                         token_quote = QuoteContext::Opaque;
@@ -1294,18 +1318,64 @@ fn push_token(
 fn quote_at(text: &str, cursor: usize) -> QuoteContext {
     let prefix = &text[..cursor];
     let mut quote = QuoteContext::Unquoted;
+    let mut ansi_c_single = false;
     let mut escaped = false;
-    for character in prefix.chars() {
+    let mut in_comment = false;
+    let mut at_word_start = true;
+    let mut chars = prefix.chars().peekable();
+    while let Some(character) = chars.next() {
+        if in_comment {
+            if matches!(character, '\n' | '\r') {
+                in_comment = false;
+                at_word_start = true;
+            }
+            continue;
+        }
         if escaped {
             escaped = false;
+            at_word_start = false;
             continue;
         }
         match (quote, character) {
-            (QuoteContext::Unquoted | QuoteContext::Double, '\\') => escaped = true,
-            (QuoteContext::Unquoted, '\'') => quote = QuoteContext::Single,
-            (QuoteContext::Unquoted, '"') => quote = QuoteContext::Double,
-            (QuoteContext::Single, '\'') | (QuoteContext::Double, '"') => {
+            (QuoteContext::Unquoted, '#') if at_word_start => {
+                in_comment = true;
+            }
+            (QuoteContext::Unquoted, '$') if chars.peek() == Some(&'\'') => {
+                chars.next();
+                quote = QuoteContext::Single;
+                ansi_c_single = true;
+                at_word_start = false;
+            }
+            (QuoteContext::Unquoted | QuoteContext::Double, '\\') => {
+                escaped = true;
+                at_word_start = false;
+            }
+            (QuoteContext::Single, '\\') if ansi_c_single => {
+                escaped = true;
+            }
+            (QuoteContext::Unquoted, '\'') => {
+                quote = QuoteContext::Single;
+                ansi_c_single = false;
+                at_word_start = false;
+            }
+            (QuoteContext::Unquoted, '"') => {
+                quote = QuoteContext::Double;
+                at_word_start = false;
+            }
+            (QuoteContext::Single, '\'') => {
                 quote = QuoteContext::Unquoted;
+                ansi_c_single = false;
+                at_word_start = false;
+            }
+            (QuoteContext::Double, '"') => {
+                quote = QuoteContext::Unquoted;
+                at_word_start = false;
+            }
+            (QuoteContext::Unquoted, c) if c.is_ascii_whitespace() || "|;&<>".contains(c) => {
+                at_word_start = true;
+            }
+            (QuoteContext::Unquoted, _) => {
+                at_word_start = false;
             }
             _ => {}
         }
@@ -1317,10 +1387,19 @@ fn cook_word(raw: &str) -> String {
     let mut output = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     let mut quote = QuoteContext::Unquoted;
+    let mut ansi_c_single = false;
     while let Some(character) = chars.next() {
         match quote {
             QuoteContext::Unquoted => match character {
-                '\'' => quote = QuoteContext::Single,
+                '\'' => {
+                    quote = QuoteContext::Single;
+                    ansi_c_single = false;
+                }
+                '$' if chars.peek() == Some(&'\'') => {
+                    chars.next();
+                    quote = QuoteContext::Single;
+                    ansi_c_single = true;
+                }
                 '"' => quote = QuoteContext::Double,
                 '\\' => {
                     if let Some(next) = chars.next()
@@ -1334,6 +1413,22 @@ fn cook_word(raw: &str) -> String {
             QuoteContext::Single => {
                 if character == '\'' {
                     quote = QuoteContext::Unquoted;
+                    ansi_c_single = false;
+                } else if ansi_c_single && character == '\\' {
+                    if let Some(next) = chars.next() {
+                        match next {
+                            '\\' => output.push('\\'),
+                            '\'' => output.push('\''),
+                            '"' => output.push('"'),
+                            'n' => output.push('\n'),
+                            'r' => output.push('\r'),
+                            't' => output.push('\t'),
+                            other => {
+                                output.push('\\');
+                                output.push(other);
+                            }
+                        }
+                    }
                 } else {
                     output.push(character);
                 }
@@ -1365,20 +1460,70 @@ const fn is_segment_boundary(kind: TokenKind) -> bool {
     )
 }
 
+fn advance_escaped(bytes: &[u8], index: usize) -> usize {
+    if index + 1 >= bytes.len() {
+        bytes.len()
+    } else {
+        (index + 1 + utf8_width_at(bytes, index + 1)).min(bytes.len())
+    }
+}
+
 fn consume_opaque(bytes: &[u8], mut index: usize) -> usize {
     let mut depth = 1_u32;
+    let mut quote = QuoteContext::Unquoted;
+    let mut ansi_c_single = false;
     while index < bytes.len() && depth > 0 {
-        match bytes[index] {
-            b'(' => {
-                depth += 1;
-                index += 1;
+        let byte = bytes[index];
+        match quote {
+            QuoteContext::Unquoted => match byte {
+                b'(' => {
+                    depth += 1;
+                    index += 1;
+                }
+                b')' => {
+                    depth -= 1;
+                    index += 1;
+                }
+                b'\'' => {
+                    quote = QuoteContext::Single;
+                    ansi_c_single = false;
+                    index += 1;
+                }
+                b'$' if bytes.get(index + 1) == Some(&b'\'') => {
+                    quote = QuoteContext::Single;
+                    ansi_c_single = true;
+                    index += 2;
+                }
+                b'"' => {
+                    quote = QuoteContext::Double;
+                    index += 1;
+                }
+                b'\\' => index = advance_escaped(bytes, index),
+                _ => index += utf8_width_at(bytes, index),
+            },
+            QuoteContext::Single => {
+                if ansi_c_single && byte == b'\\' {
+                    index = advance_escaped(bytes, index);
+                } else {
+                    index += utf8_width_at(bytes, index);
+                    if byte == b'\'' {
+                        quote = QuoteContext::Unquoted;
+                        ansi_c_single = false;
+                    }
+                }
             }
-            b')' => {
-                depth -= 1;
-                index += 1;
-            }
-            b'\\' => index = (index + 2).min(bytes.len()),
-            _ => index += 1,
+            QuoteContext::Double => match byte {
+                b'"' => {
+                    quote = QuoteContext::Unquoted;
+                    index += 1;
+                }
+                b'\\' => index = advance_escaped(bytes, index),
+                b'$' if bytes.get(index + 1) == Some(&b'(') => {
+                    index = consume_opaque(bytes, index + 2);
+                }
+                _ => index += utf8_width_at(bytes, index),
+            },
+            QuoteContext::Opaque => index += utf8_width_at(bytes, index),
         }
     }
     index
@@ -1388,8 +1533,8 @@ fn consume_backticks(bytes: &[u8], mut index: usize) -> usize {
     while index < bytes.len() {
         match bytes[index] {
             b'`' => return index + 1,
-            b'\\' => index = (index + 2).min(bytes.len()),
-            _ => index += 1,
+            b'\\' => index = advance_escaped(bytes, index),
+            _ => index += utf8_width_at(bytes, index),
         }
     }
     index

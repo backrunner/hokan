@@ -1,4 +1,4 @@
-use avt::Vt;
+use avt::Terminal;
 use hokan::terminal::{
     BufferRevision, CellPos, CursorRestore, FrameRevision, FrameTicket, OverlayCompositor,
     OverlayRow, OverlaySurfaceRenderer, OverlayView, RiskLevel, ScreenEpoch, ScreenRevision,
@@ -62,13 +62,17 @@ fn fallback_navigation_has_no_blank_intermediate_and_both_models_agree() {
     assert_eq!(second.staged().changed_rows, vec![5]);
     assert_forbidden_sequences_absent(&second.staged().bytes);
 
-    let mut vt100 = vt100::Parser::new(ROWS, COLS, 0);
-    let mut avt = Vt::new(COLS as usize, ROWS as usize);
+    let mut vt100 = vt100::Parser::new(
+        std::num::NonZeroU16::new(ROWS).expect("non-zero rows"),
+        std::num::NonZeroU16::new(COLS).expect("non-zero cols"),
+        0,
+    );
+    let mut avt = Terminal::new(COLS as usize, ROWS as usize).expect("valid avt size");
     let prompt = b"\x1b[4;1H$ ls";
     vt100.process(prompt);
-    avt.feed_str(std::str::from_utf8(prompt).expect("prompt transcript is UTF-8"));
+    avt.feed(std::str::from_utf8(prompt).expect("prompt transcript is UTF-8"));
     vt100.process(&first_bytes);
-    avt.feed_str(std::str::from_utf8(&first_bytes).expect("frame transcript is UTF-8"));
+    avt.feed(std::str::from_utf8(&first_bytes).expect("frame transcript is UTF-8"));
 
     // Feed avt only complete UTF-8 sequences: the overlay now contains
     // multi-byte glyphs (box drawing, ▶, Nerd Font icons), and feeding single
@@ -79,14 +83,21 @@ fn fallback_navigation_has_no_blank_intermediate_and_both_models_agree() {
         vt100.process(std::slice::from_ref(&byte));
         pending.push(byte);
         if let Ok(chunk) = std::str::from_utf8(&pending) {
-            avt.feed_str(chunk);
+            avt.feed(chunk);
             pending.clear();
         }
 
         assert!(!vt100_region_is_blank(vt100.screen()));
         assert!(!avt_region_is_blank(&avt));
         assert!(vt100_row(vt100.screen(), 3).starts_with("$ ls"));
-        assert!(avt.line(3).chars().collect::<String>().starts_with("$ ls"));
+        assert!(
+            avt.screen()
+                .row(3)
+                .expect("avt row")
+                .chars()
+                .collect::<String>()
+                .starts_with("$ ls")
+        );
     }
     assert!(
         pending.is_empty(),
@@ -95,7 +106,7 @@ fn fallback_navigation_has_no_blank_intermediate_and_both_models_agree() {
 
     assert_models_match(&vt100, &avt);
     assert_eq!(vt100.screen().cursor_position(), (3, 4));
-    assert_eq!(avt.cursor(), (4, 3));
+    assert_eq!((avt.cursor().col, avt.cursor().row), (4, 3));
     assert!(avt.cursor().visible);
 }
 
@@ -148,10 +159,14 @@ fn moved_overlay_blanks_vacated_cells_and_both_models_agree() {
         .expect("moved frame should compose");
     assert_forbidden_sequences_absent(&second.staged().bytes);
 
-    let mut vt100 = vt100::Parser::new(ROWS, COLS, 0);
-    let mut avt = Vt::new(COLS as usize, ROWS as usize);
+    let mut vt100 = vt100::Parser::new(
+        std::num::NonZeroU16::new(ROWS).expect("non-zero rows"),
+        std::num::NonZeroU16::new(COLS).expect("non-zero cols"),
+        0,
+    );
+    let mut avt = Terminal::new(COLS as usize, ROWS as usize).expect("valid avt size");
     vt100.process(&first_bytes);
-    avt.feed_str(std::str::from_utf8(&first_bytes).expect("frame transcript is UTF-8"));
+    avt.feed(std::str::from_utf8(&first_bytes).expect("frame transcript is UTF-8"));
     assert_eq!(
         vt100
             .screen()
@@ -166,7 +181,7 @@ fn moved_overlay_blanks_vacated_cells_and_both_models_agree() {
         vt100.process(std::slice::from_ref(&byte));
         pending.push(byte);
         if let Ok(chunk) = std::str::from_utf8(&pending) {
-            avt.feed_str(chunk);
+            avt.feed(chunk);
             pending.clear();
         }
     }
@@ -196,7 +211,7 @@ fn moved_overlay_blanks_vacated_cells_and_both_models_agree() {
     );
     assert_models_match(&vt100, &avt);
     assert_eq!(vt100.screen().cursor_position(), (3, 4));
-    assert_eq!(avt.cursor(), (4, 3));
+    assert_eq!((avt.cursor().col, avt.cursor().row), (4, 3));
 }
 
 #[test]
@@ -246,9 +261,17 @@ fn assert_chinese_overlay_cleanup(move_overlay: bool, shell_overwrite: bool) {
         .expect("Chinese primary text");
     let mut compositor = OverlayCompositor::default();
     let mut model = TerminalModel::new(size);
-    let mut vt100 = vt100::Parser::new(ROWS, COLS, 0);
-    let mut background_probe = vt100::Parser::new(ROWS, COLS, 0);
-    let mut avt = Vt::new(COLS as usize, ROWS as usize);
+    let mut vt100 = vt100::Parser::new(
+        std::num::NonZeroU16::new(ROWS).expect("non-zero rows"),
+        std::num::NonZeroU16::new(COLS).expect("non-zero cols"),
+        0,
+    );
+    let mut background_probe = vt100::Parser::new(
+        std::num::NonZeroU16::new(ROWS).expect("non-zero rows"),
+        std::num::NonZeroU16::new(COLS).expect("non-zero cols"),
+        0,
+    );
+    let mut avt = Terminal::new(COLS as usize, ROWS as usize).expect("valid avt size");
     let first = compositor
         .prepare(
             key,
@@ -279,7 +302,7 @@ fn assert_chinese_overlay_cleanup(move_overlay: bool, shell_overwrite: bool) {
         })
         .collect();
     background_probe.process(background_bytes.as_bytes());
-    avt.feed_str(std::str::from_utf8(bytes).expect("UTF-8 frame"));
+    avt.feed(std::str::from_utf8(bytes).expect("UTF-8 frame"));
     compositor.commit(first).expect("commit first frame");
 
     if shell_overwrite {
@@ -289,7 +312,7 @@ fn assert_chinese_overlay_cleanup(move_overlay: bool, shell_overwrite: bool) {
         model.process(shell.as_bytes()).expect("shell output");
         vt100.process(shell.as_bytes());
         background_probe.process(shell.as_bytes());
-        avt.feed_str(&shell);
+        avt.feed(&shell);
         compositor.invalidate_diff_base();
     }
 
@@ -323,7 +346,7 @@ fn assert_chinese_overlay_cleanup(move_overlay: bool, shell_overwrite: bool) {
     assert_forbidden_sequences_absent(&cleanup.staged().bytes);
     vt100.process(&cleanup.staged().bytes);
     background_probe.process(&cleanup.staged().bytes);
-    avt.feed_str(std::str::from_utf8(&cleanup.staged().bytes).expect("UTF-8 frame"));
+    avt.feed(std::str::from_utf8(&cleanup.staged().bytes).expect("UTF-8 frame"));
     for row in geometry.rect.y..geometry.rect.bottom() {
         for col in geometry.rect.x..geometry.rect.right() {
             if move_overlay && moved.rect.contains((col, row).into()) {
@@ -351,7 +374,7 @@ fn assert_chinese_overlay_cleanup(move_overlay: bool, shell_overwrite: bool) {
                 vt100::Color::Default,
                 "cleanup did not explicitly reset background at ({row}, {col})"
             );
-            let cell = &avt.line(row as usize).cells()[col as usize];
+            let cell = &avt.screen().row(row as usize).expect("avt row").cells()[col as usize];
             assert_eq!(
                 cell.pen().background(),
                 None,
@@ -394,7 +417,7 @@ fn assert_chinese_overlay_cleanup(move_overlay: bool, shell_overwrite: bool) {
     }
     assert_models_match(&vt100, &avt);
     assert_eq!(vt100.screen().cursor_position(), (3, 4));
-    assert_eq!(avt.cursor(), (4, 3));
+    assert_eq!((avt.cursor().col, avt.cursor().row), (4, 3));
 }
 
 fn view(selected: u64) -> OverlayView {
@@ -427,9 +450,15 @@ fn vt100_region_is_blank(screen: &vt100::Screen) -> bool {
     })
 }
 
-fn avt_region_is_blank(terminal: &Vt) -> bool {
-    (OVERLAY_TOP as usize..(OVERLAY_TOP + OVERLAY_HEIGHT) as usize)
-        .all(|row| terminal.line(row).chars().all(char::is_whitespace))
+fn avt_region_is_blank(terminal: &Terminal) -> bool {
+    (OVERLAY_TOP as usize..(OVERLAY_TOP + OVERLAY_HEIGHT) as usize).all(|row| {
+        terminal
+            .screen()
+            .row(row)
+            .expect("avt row")
+            .chars()
+            .all(char::is_whitespace)
+    })
 }
 
 fn vt100_row(screen: &vt100::Screen, row: u16) -> String {
@@ -447,10 +476,16 @@ fn vt100_row(screen: &vt100::Screen, row: u16) -> String {
         .collect()
 }
 
-fn assert_models_match(vt100: &vt100::Parser, avt: &Vt) {
+fn assert_models_match(vt100: &vt100::Parser, avt: &Terminal) {
     for row in 0..ROWS {
         let vt100_row = vt100_row(vt100.screen(), row);
-        let avt_row: String = avt.line(row as usize).chars().take(COLS as usize).collect();
+        let avt_row: String = avt
+            .screen()
+            .row(row as usize)
+            .expect("avt row")
+            .chars()
+            .take(COLS as usize)
+            .collect();
         assert_eq!(
             vt100_row.trim_end(),
             avt_row.trim_end(),

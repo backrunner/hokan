@@ -27,6 +27,10 @@ pub(crate) async fn request(
     user_content: &str,
     cancel: &CancellationToken,
 ) -> Result<Vec<crate::ai::AiCommand>, AiClientError> {
+    // ChatGPT's Codex OAuth backend (`chatgpt.com/backend-api/codex/responses`)
+    // requires `stream: true` and rejects `max_output_tokens`, whereas the
+    // direct OpenAI Responses API accepts non-streaming JSON with a token cap.
+    let chatgpt_codex = client.provider_slug() == "openai-oauth";
     let request = ResponsesRequest {
         model: &client.model,
         instructions: SYSTEM_PROMPT,
@@ -37,7 +41,8 @@ pub(crate) async fn request(
                 text: user_content,
             }],
         }],
-        max_output_tokens: 500,
+        max_output_tokens: (!chatgpt_codex).then_some(500),
+        stream: chatgpt_codex.then_some(true),
         store: false,
     };
     let mut builder = client
@@ -49,6 +54,9 @@ pub(crate) async fn request(
             reqwest::header::USER_AGENT,
             concat!("hokan/", env!("CARGO_PKG_VERSION")),
         );
+    if chatgpt_codex {
+        builder = builder.header(reqwest::header::ACCEPT, "text/event-stream");
+    }
     if let Some(account_id) = &auth.account_id {
         builder = builder.header("ChatGPT-Account-Id", account_id);
     }
@@ -57,10 +65,22 @@ pub(crate) async fn request(
 }
 
 /// Concatenates every `output[].content[]` item of type `output_text`, then
-/// falls back to the top-level `output_text` convenience field.
+/// falls back to the top-level `output_text` convenience field. Supports both
+/// plain JSON responses (OpenAI API / relays) and SSE event streams returned
+/// by the ChatGPT Codex backend.
 fn parse_response(body: &[u8]) -> Result<Vec<crate::ai::AiCommand>, AiClientError> {
-    let response: ResponsesReply =
-        serde_json::from_slice(body).map_err(|_| AiClientError::InvalidResponse)?;
+    let text = if let Ok(response) = serde_json::from_slice::<ResponsesReply>(body) {
+        extract_reply_text(response)
+    } else {
+        extract_sse_text(body)?
+    };
+    if text.is_empty() {
+        return Err(AiClientError::InvalidResponse);
+    }
+    crate::ai::parse_ai_commands(&text).map_err(|_| AiClientError::InvalidResponse)
+}
+
+fn extract_reply_text(response: ResponsesReply) -> String {
     let mut text = String::new();
     for item in &response.output {
         for content in &item.content {
@@ -76,10 +96,51 @@ fn parse_response(body: &[u8]) -> Result<Vec<crate::ai::AiCommand>, AiClientErro
     {
         text = convenience;
     }
-    if text.is_empty() {
+    text
+}
+
+fn extract_sse_text(body: &[u8]) -> Result<String, AiClientError> {
+    let raw = std::str::from_utf8(body).map_err(|_| AiClientError::InvalidResponse)?;
+    let mut deltas = String::new();
+    let mut completed = String::new();
+    let mut saw_data = false;
+    for line in raw.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = data.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        saw_data = true;
+        let Ok(event) = serde_json::from_str::<ResponsesStreamEvent>(payload) else {
+            continue;
+        };
+        match event.kind.as_str() {
+            "response.output_text.delta" => {
+                if let Some(delta) = event.delta {
+                    deltas.push_str(&delta);
+                }
+            }
+            "response.completed" | "response.done" => {
+                if let Some(response) = event.response {
+                    let extracted = extract_reply_text(response);
+                    if !extracted.is_empty() {
+                        completed = extracted;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !saw_data {
         return Err(AiClientError::InvalidResponse);
     }
-    crate::ai::parse_ai_commands(&text).map_err(|_| AiClientError::InvalidResponse)
+    Ok(if !completed.is_empty() {
+        completed
+    } else {
+        deltas
+    })
 }
 
 #[derive(Serialize)]
@@ -87,8 +148,21 @@ struct ResponsesRequest<'a> {
     model: &'a str,
     instructions: &'a str,
     input: Vec<ResponsesInput<'a>>,
-    max_output_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
     store: bool,
+}
+
+#[derive(Deserialize)]
+struct ResponsesStreamEvent {
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    delta: Option<String>,
+    #[serde(default)]
+    response: Option<ResponsesReply>,
 }
 
 #[derive(Serialize)]
@@ -224,7 +298,8 @@ mod tests {
                 .expect("prompt text")
                 .contains("list the current directory")
         );
-        assert_eq!(body["max_output_tokens"], 500);
+        assert!(body.get("max_output_tokens").is_none());
+        assert_eq!(body["stream"], true);
         assert_eq!(body["store"], false);
         join.join().expect("server");
     }
@@ -307,6 +382,53 @@ mod tests {
         let error = runtime().block_on(client.request(&context(), &cancel));
         release_sender.send(()).expect("release server");
         assert_eq!(error.expect_err("cancel request"), AiClientError::Cancelled);
+        join.join().expect("server");
+    }
+
+    #[test]
+    fn parses_sse_codex_stream_and_keeps_max_output_tokens_for_openai_api() {
+        let sse = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"commands\\\":[{\\\"command\\\":\\\"ls\\\",\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\\"explanation\\\":\\\"list\\\"}]}\"}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let commands = parse_response(sse.as_bytes()).expect("SSE delta response");
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].command, "ls");
+
+        let directory = tempfile::tempdir().expect("credential directory");
+        let credential_path = directory.path().join("credentials.toml");
+        crate::config::write_credential(
+            &credential_path,
+            "openai-api",
+            &crate::config::ProviderCredential::ApiKey(zeroize::Zeroizing::new(
+                "sk-test".to_owned(),
+            )),
+        )
+        .expect("write key");
+        let (base, requests, join) =
+            spawn_mock_server(1, |_| json_reply("200 OK", two_part_reply()));
+        let config = AiConfig {
+            enabled: true,
+            provider: "openai-api".into(),
+            auth: crate::config::AiAuth::ApiKey,
+            endpoint: base,
+            model: "gpt-5.4".into(),
+            api_key_file: Some(credential_path.clone()),
+            timeout_ms: 1_000,
+            ..AiConfig::default()
+        };
+        let client = AiClient::new(&config, &credential_path).expect("client");
+        runtime()
+            .block_on(client.request(&context(), &CancellationToken::new()))
+            .expect("openai-api response");
+        let request = String::from_utf8(requests.recv().expect("request")).expect("UTF-8");
+        let body: serde_json::Value =
+            serde_json::from_str(&request_body(request.as_bytes())).expect("JSON");
+        assert_eq!(body["max_output_tokens"], 500);
+        assert!(body.get("stream").is_none());
         join.join().expect("server");
     }
 }

@@ -212,6 +212,8 @@ impl<W: Write> OutputActor<W> {
             || self.model.alternate_screen()
             || self.model.confidence() == AnchorConfidence::Unknown
             || !self.scanner.is_safe()
+            || self.model.sync_ownership() == SyncOwnership::External
+            || self.capability == SyncOutputCapability::BusyExternal
             || self.size.cols < 2
             || self.size.rows <= height
         {
@@ -222,11 +224,21 @@ impl<W: Write> OutputActor<W> {
         let required_bottom = cursor.row.saturating_add(1).saturating_add(height);
         let scroll = required_bottom.saturating_sub(self.size.rows);
         if scroll > 0 {
+            if self.compositor.has_painted_footprint()
+                && self
+                    .compositor
+                    .footprint_key()
+                    .is_some_and(|key| key.rect.y < scroll)
+                && self.hide_rejection().is_none()
+            {
+                self.erase_footprint()?;
+            }
             let restore = self.model.cursor_restore();
             let synchronized = self.capability == SyncOutputCapability::AvailableIdle
                 && self.model.sync_ownership() != SyncOwnership::External;
             let bytes = scroll_room_bytes(self.size.rows, cursor, scroll, &restore, synchronized);
-            self.guard.write_control(&bytes)?;
+            self.guard
+                .write_synchronized_control(&bytes, synchronized)?;
             self.model.apply_hokan_frame(&bytes);
             self.compositor.shift_up(scroll);
         }

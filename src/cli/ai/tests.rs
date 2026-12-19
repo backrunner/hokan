@@ -567,9 +567,12 @@ fn broken_existing_config_aborts_before_any_write() {
 
 #[test]
 fn non_terminal_stdio_is_rejected_before_any_io() {
-    // cargo test 会捕获 stdout（非终端），门控必然触发。
-    let error = run(AiCommand::Setup).expect_err("non-terminal stdio must be rejected");
-    assert!(error.to_string().contains("hokan config ai"));
+    for (stdin_tty, stdout_tty) in [(false, false), (true, false), (false, true)] {
+        let error = require_terminal_stdio(stdin_tty, stdout_tty)
+            .expect_err("non-terminal stdio must be rejected");
+        assert!(error.to_string().contains("hokan config ai"));
+    }
+    require_terminal_stdio(true, true).expect("interactive tty stdio must be accepted");
 }
 
 #[test]

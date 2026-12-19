@@ -119,6 +119,7 @@ pub fn rank_and_dedupe(
                     | crate::completion::CandidateSource::CommandHelp
                     | crate::completion::CandidateSource::Project
             )
+            && !candidate.provenance.starts_with("git:commit:")
             && best_match.priority < 3
         {
             continue;
@@ -163,7 +164,13 @@ pub fn rank_and_dedupe(
             else {
                 continue;
             };
-            if trim_insignificant_spacing(&resulting) == current_buffer {
+            let unchanged = match candidate.action {
+                CandidateAction::InsertAndContinue { .. } => {
+                    resulting.as_str() == context.buffer.text.as_ref()
+                }
+                _ => trim_insignificant_spacing(&resulting) == current_buffer,
+            };
+            if unchanged {
                 continue;
             }
             DedupeKey::ResultingBuffer(resulting)
@@ -281,11 +288,16 @@ fn merge_score_signals(
 
 fn candidate_match_signal(matcher: &FoldedMatcher<'_>, candidate: &Candidate) -> MatchSignal {
     let display = matcher.signal_for_text(&candidate.display.primary);
-    match &candidate.edit {
+    let best = match &candidate.edit {
         Some(edit) if edit.replacement != candidate.display.primary => {
             display.max(matcher.signal_for_text(&edit.replacement))
         }
         _ => display,
+    };
+    if candidate.provenance.starts_with("git:commit:") {
+        best.max(matcher.signal_for_text(&candidate.display.description))
+    } else {
+        best
     }
 }
 

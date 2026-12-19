@@ -128,6 +128,9 @@ impl ProviderEntry {
             (None, Some(access_token), Some(refresh_token), Some(expires_at)) => {
                 validate_secret(&access_token)?;
                 validate_secret(&refresh_token)?;
+                if let Some(account_id) = self.account_id.as_deref() {
+                    validate_account_id(account_id)?;
+                }
                 Ok(ProviderCredential::OAuth(OAuthTokens {
                     access_token,
                     refresh_token,
@@ -170,7 +173,11 @@ pub(super) fn validate_credential(credential: &ProviderCredential) -> Result<(),
         ProviderCredential::ApiKey(key) => validate_secret(key),
         ProviderCredential::OAuth(tokens) => {
             validate_secret(&tokens.access_token)?;
-            validate_secret(&tokens.refresh_token)
+            validate_secret(&tokens.refresh_token)?;
+            if let Some(account_id) = tokens.account_id.as_deref() {
+                validate_account_id(account_id)?;
+            }
+            Ok(())
         }
     }
 }
@@ -228,6 +235,19 @@ pub(crate) fn validate_secret(key: &str) -> Result<(), CredentialError> {
         || key.len() > API_KEY_MAX_BYTES
         || key.trim() != key
         || key.chars().any(char::is_control)
+    {
+        return Err(CredentialError::InvalidSecret);
+    }
+    Ok(())
+}
+
+/// Validates an optional ChatGPT/Codex account id sent in the
+/// `ChatGPT-Account-Id` HTTP header (printable ASCII without whitespace or
+/// control characters).
+pub(crate) fn validate_account_id(value: &str) -> Result<(), CredentialError> {
+    if value.is_empty()
+        || value.len() > 256
+        || !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
     {
         return Err(CredentialError::InvalidSecret);
     }

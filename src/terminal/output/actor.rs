@@ -48,6 +48,7 @@ pub struct OutputActor<W: Write> {
     /// the compositor's paint serial at rejection time so a newer committed
     /// frame supersedes it instead of being erased by the retry.
     pub(super) pending_hide: Option<u64>,
+    pub(super) pending_probes: VecDeque<Vec<u8>>,
     pub(super) size: TerminalSize,
     pub(super) report: OutputReport,
     pub(super) debug_log: Option<DebugLog>,
@@ -99,6 +100,7 @@ impl<W: Write> OutputActor<W> {
             cursor_probe_revision: None,
             foreground: false,
             pending_hide: None,
+            pending_probes: VecDeque::new(),
             size,
             report: OutputReport::default(),
             debug_log: None,
@@ -159,6 +161,7 @@ impl<W: Write> OutputActor<W> {
             }
             self.retry_pending_hide()?;
             self.flush_title()?;
+            self.flush_probes()?;
             self.try_commit_latest(Instant::now())?;
             if let Some(sender) = barrier {
                 let _ = sender.send(());
@@ -216,7 +219,10 @@ impl<W: Write> OutputActor<W> {
             ControlCommand::SetBracketedPaste(enabled) => {
                 self.guard.set_bracketed_paste(enabled)?;
             }
-            ControlCommand::Probe(bytes) => self.guard.write_control(&bytes)?,
+            ControlCommand::Probe(bytes) => {
+                self.pending_probes.push_back(bytes);
+                self.flush_probes()?;
+            }
             ControlCommand::Resize(size) => {
                 self.model.resize(size)?;
                 self.size = size;
@@ -226,7 +232,11 @@ impl<W: Write> OutputActor<W> {
                     .max(1);
                 self.renderer =
                     OverlaySurfaceRenderer::new(height, self.surface_theme, self.nerd_fonts);
-                self.compositor.invalidate();
+                if self.pending_hide.is_some() {
+                    self.compositor.invalidate_diff_base();
+                } else {
+                    self.compositor.invalidate();
+                }
                 self.latest_frame = None;
                 self.readiness = RenderReadiness::Unknown;
                 self.cursor_probe_ready = false;
@@ -253,7 +263,11 @@ impl<W: Write> OutputActor<W> {
                     .max(1);
                 self.renderer =
                     OverlaySurfaceRenderer::new(height, self.surface_theme, self.nerd_fonts);
-                self.compositor.invalidate();
+                if self.pending_hide.is_some() {
+                    self.compositor.invalidate_diff_base();
+                } else {
+                    self.compositor.invalidate();
+                }
                 self.latest_frame = None;
             }
             ControlCommand::SetForeground(foreground) => {
@@ -417,6 +431,16 @@ impl<W: Write> OutputActor<W> {
         Ok(())
     }
 
+    fn flush_probes(&mut self) -> Result<(), OutputError> {
+        if !self.scanner.is_safe() || self.decoder.has_pending_bytes() {
+            return Ok(());
+        }
+        while let Some(bytes) = self.pending_probes.pop_front() {
+            self.guard.write_control(&bytes)?;
+        }
+        Ok(())
+    }
+
     fn flush_decoder_tail(&mut self) -> Result<(), OutputError> {
         let tail = self.decoder.finish();
         if tail.is_empty() {
@@ -476,6 +500,7 @@ pub(super) fn segment_may_scroll(
     size: TerminalSize,
 ) -> bool {
     let mut printable_cells = 0_u64;
+    let mut cursor_repositioned = false;
     let mut index = 0;
     while index < segment.len() {
         match segment[index] {
@@ -490,12 +515,17 @@ pub(super) fn segment_may_scroll(
                     Some(b'[') => {
                         index += 1;
                         if let Some((final_byte, has_params)) = scan_csi_final(segment, &mut index)
-                            && (matches!(final_byte, b'S' | b'T' | b'L' | b'M' | b'r' | b'b')
+                        {
+                            if matches!(final_byte, b'S' | b'T' | b'L' | b'M' | b'r' | b'b')
                                 // Bare CSI s is SCOSC (save cursor — no
                                 // scroll); with params it is DECSLRM.
-                                || final_byte == b's' && has_params)
-                        {
-                            return true;
+                                || final_byte == b's' && has_params
+                            {
+                                return true;
+                            }
+                            if matches!(final_byte, b'H' | b'f' | b'B' | b'E' | b'd') {
+                                cursor_repositioned = true;
+                            }
                         }
                         continue;
                     }
@@ -514,11 +544,15 @@ pub(super) fn segment_may_scroll(
             }
             0x9b => {
                 index += 1;
-                if let Some((final_byte, has_params)) = scan_csi_final(segment, &mut index)
-                    && (matches!(final_byte, b'S' | b'T' | b'L' | b'M' | b'r' | b'b')
-                        || final_byte == b's' && has_params)
-                {
-                    return true;
+                if let Some((final_byte, has_params)) = scan_csi_final(segment, &mut index) {
+                    if matches!(final_byte, b'S' | b'T' | b'L' | b'M' | b'r' | b'b')
+                        || final_byte == b's' && has_params
+                    {
+                        return true;
+                    }
+                    if matches!(final_byte, b'H' | b'f' | b'B' | b'E' | b'd') {
+                        cursor_repositioned = true;
+                    }
                 }
                 continue;
             }
@@ -529,19 +563,21 @@ pub(super) fn segment_may_scroll(
                 continue;
             }
             0x20..=0x7e => printable_cells += 1,
-            // UTF-8 lead bytes occupy one cell each; stepping over the
-            // continuation bytes keeps C1-looking code units out of the scan.
+            // Count 3- and 4-byte UTF-8 sequences conservatively as 2 cells so
+            // wide CJK/emoji cannot wrap past the bottom corner undetected, and
+            // only step past actual continuation bytes so malformed UTF-8 cannot
+            // hide a following newline or escape.
             0xc0..=0xdf => {
                 printable_cells += 1;
-                index += 1;
+                skip_utf8_continuations(segment, &mut index, 1);
             }
             0xe0..=0xef => {
-                printable_cells += 1;
-                index += 2;
+                printable_cells += 2;
+                skip_utf8_continuations(segment, &mut index, 2);
             }
             0xf0..=0xf7 => {
-                printable_cells += 1;
-                index += 3;
+                printable_cells += 2;
+                skip_utf8_continuations(segment, &mut index, 3);
             }
             _ => {}
         }
@@ -554,7 +590,20 @@ pub(super) fn segment_may_scroll(
     let last_row = size.rows.saturating_sub(1);
     let to_corner = u64::from(last_row.saturating_sub(cursor.row)) * u64::from(size.cols)
         + u64::from(size.cols.saturating_sub(cursor.col));
-    printable_cells != 0 && printable_cells >= to_corner
+    printable_cells != 0 && (cursor_repositioned || printable_cells >= to_corner)
+}
+
+fn skip_utf8_continuations(segment: &[u8], index: &mut usize, max: usize) {
+    for _ in 0..max {
+        if segment
+            .get(*index + 1)
+            .is_some_and(|byte| (0x80..=0xbf).contains(byte))
+        {
+            *index += 1;
+        } else {
+            break;
+        }
+    }
 }
 
 /// Advance `index` past a CSI's parameter and intermediate bytes and return

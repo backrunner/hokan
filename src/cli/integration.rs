@@ -211,8 +211,8 @@ fn integration_block(
     if on_demand {
         return on_demand_block(shell, executable, rc_file);
     }
-    let executable = quote_shell_word(executable);
-    let rc_file = quote_shell_word(rc_file);
+    let executable = quote_word_for_shell(shell, executable);
+    let rc_file = quote_word_for_shell(shell, rc_file);
     let command = match shell {
         ShellKind::Fish => format!(
             "begin\n\
@@ -334,8 +334,8 @@ fn integration_block(
 }
 
 fn on_demand_block(shell: ShellKind, executable: &Path, rc_file: &Path) -> String {
-    let executable = quote_shell_word(executable);
-    let rc_file = quote_shell_word(rc_file);
+    let executable = quote_word_for_shell(shell, executable);
+    let rc_file = quote_word_for_shell(shell, rc_file);
     let command = match shell {
         ShellKind::Fish => format!(
             "begin\n\
@@ -377,22 +377,39 @@ fn on_demand_block(shell: ShellKind, executable: &Path, rc_file: &Path) -> Strin
     )
 }
 
+fn quote_word_for_shell(shell: ShellKind, path: &Path) -> String {
+    match shell {
+        ShellKind::Fish => quote_fish_word(path),
+        ShellKind::Zsh | ShellKind::Bash => quote_shell_word(path),
+    }
+}
+
 fn quote_shell_word(path: &Path) -> String {
     let value = path.to_string_lossy();
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+fn quote_fish_word(path: &Path) -> String {
+    let value = path.to_string_lossy();
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
 fn resolve_rc_target(path: &Path) -> crate::Result<PathBuf> {
-    match fs::symlink_metadata(path) {
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        env::current_dir()?.join(path)
+    };
+    match fs::symlink_metadata(&absolute) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            fs::canonicalize(path).map_err(Into::into)
+            fs::canonicalize(&absolute).map_err(Into::into)
         }
-        Ok(metadata) if metadata.file_type().is_file() => Ok(path.to_owned()),
+        Ok(metadata) if metadata.file_type().is_file() => Ok(absolute),
         Ok(_) => Err(crate::Error::Config(format!(
             "refusing to modify non-file shell configuration {}",
-            path.display()
+            absolute.display()
         ))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path.to_owned()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(absolute),
         Err(error) => Err(error.into()),
     }
 }
@@ -461,45 +478,45 @@ fn read_optional_utf8(path: &Path) -> crate::Result<Option<RcFile>> {
 }
 
 fn block_range(contents: &str) -> crate::Result<Option<std::ops::Range<usize>>> {
-    // Match both current and legacy (pre-rename `hokann`) marker pairs; the
-    // two pairs are disjoint strings, so each index belongs to exactly one
-    // variant. Any combination other than a single matched pair is rejected.
-    let mut starts: Vec<(usize, &str)> = contents
-        .match_indices(START)
-        .map(|(index, _)| (index, START))
-        .chain(
-            contents
-                .match_indices(LEGACY_START)
-                .map(|(index, _)| (index, LEGACY_START)),
-        )
-        .collect();
-    let mut ends: Vec<(usize, &str)> = contents
-        .match_indices(END)
-        .map(|(index, _)| (index, END))
-        .chain(
-            contents
-                .match_indices(LEGACY_END)
-                .map(|(index, _)| (index, LEGACY_END)),
-        )
-        .collect();
-    starts.sort_unstable_by_key(|(index, _)| *index);
-    ends.sort_unstable_by_key(|(index, _)| *index);
+    // Match both current and legacy (pre-rename `hokann`) marker pairs on full
+    // lines only so comments or commands mentioning the marker text never
+    // trigger false matches. Any combination other than a single matched pair
+    // is rejected.
+    let mut starts: Vec<(usize, &str)> = Vec::new();
+    let mut ends: Vec<(usize, usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for raw_line in contents.split_inclusive('\n') {
+        let line_end = offset + raw_line.len();
+        let without_lf = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+        if line == START {
+            starts.push((offset, START));
+        } else if line == LEGACY_START {
+            starts.push((offset, LEGACY_START));
+        } else if line == END {
+            ends.push((offset, line_end, END));
+        } else if line == LEGACY_END {
+            ends.push((offset, line_end, LEGACY_END));
+        }
+        offset = line_end;
+    }
     match (starts.as_slice(), ends.as_slice()) {
         ([], []) => Ok(None),
         // A start/end pair must use the same marker variant; mixing current
         // and legacy markers counts as malformed.
-        ([(start, start_marker)], [(end, end_marker)])
-            if start < end && (start_marker == &START) == (end_marker == &END) =>
+        ([(start, start_marker)], [(end_start, end_after_newline, end_marker)])
+            if start < end_start && (start_marker == &START) == (end_marker == &END) =>
         {
             let mut range_start = *start;
-            if range_start > 0 && contents.as_bytes().get(range_start - 1) == Some(&b'\n') {
+            let prefix = &contents[..range_start];
+            // Only absorb an extra separating blank line before the block;
+            // never swallow the newline that terminates a preceding user line.
+            if prefix.ends_with("\r\n\r\n") {
+                range_start -= 2;
+            } else if prefix.ends_with("\n\n") {
                 range_start -= 1;
             }
-            let mut range_end = end + end_marker.len();
-            if contents.as_bytes().get(range_end) == Some(&b'\n') {
-                range_end += 1;
-            }
-            Ok(Some(range_start..range_end))
+            Ok(Some(range_start..*end_after_newline))
         }
         _ => Err(crate::Error::Config(
             "malformed or duplicate Hokan integration markers; refusing to modify the file".into(),
@@ -846,6 +863,23 @@ mod tests {
         assert_eq!(
             default_rc_path_for(ShellKind::Fish, home, config, zdotdir, false),
             config.join("fish/config.fish")
+        );
+    }
+
+    #[test]
+    fn block_range_preserves_adjacent_lines_and_ignores_inline_markers() {
+        let content = format!("export A=1\n{START}\n# body\n{END}\nexport B=2\n");
+        let range = block_range(&content).expect("valid block").expect("range");
+        let mut updated = content;
+        updated.replace_range(range, "");
+        assert_eq!(updated, "export A=1\nexport B=2\n");
+
+        let inline = format!("# doc note mentioning {START} and {END}\nexport A=1\n");
+        assert_eq!(block_range(&inline).expect("inline ignored"), None);
+
+        assert_eq!(
+            quote_fish_word(Path::new("/tmp/a\\b'c")),
+            "'/tmp/a\\\\b\\'c'"
         );
     }
 }
