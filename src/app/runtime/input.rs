@@ -741,13 +741,14 @@ pub(super) fn handle_signal(
     match event {
         SignalEvent::Resize => {
             state.cancel_ai();
+            let previous_size = state.terminal_size;
             let size = current_terminal_size()?;
             state.update_terminal_size(size);
             state.overlay_visible = false;
             state.pending_confirm = None;
-            state.pending_reanchor = state.editing();
             pty.resize(size)?;
             output.resize(size).map_err(output_error)?;
+            reanchor_after_size_sync(state, pty, output, previous_size, size)?;
             Ok(false)
         }
         SignalEvent::Interrupt => {
@@ -765,14 +766,14 @@ pub(super) fn handle_signal(
             Ok(false)
         }
         SignalEvent::Continue => {
+            let previous_size = state.terminal_size;
             let size = current_terminal_size()?;
             state.update_terminal_size(size);
             state.overlay_visible = false;
-            state.need_cpr = false;
-            state.pending_reanchor = state.editing();
             state.suspended = false;
             output.resume_after_continue(size).map_err(output_error)?;
             pty.resize(size)?;
+            reanchor_after_size_sync(state, pty, output, previous_size, size)?;
             Ok(false)
         }
         SignalEvent::Terminate(signal) => {
@@ -785,6 +786,35 @@ pub(super) fn handle_signal(
             Ok(true)
         }
     }
+}
+
+fn reanchor_after_size_sync(
+    state: &mut RuntimeState,
+    pty: &PtyChild,
+    output: &OutputHandle,
+    previous_size: crate::terminal::TerminalSize,
+    size: crate::terminal::TerminalSize,
+) -> crate::Result<()> {
+    if size == previous_size {
+        // On Linux, `TIOCSWINSZ` with an unchanged size is a no-op and does not
+        // deliver `SIGWINCH`. Signal the child explicitly so it repaints after
+        // resume/refresh, and arm a direct cursor probe when editing in case
+        // the shell produces no redraw output on an unchanged-size `SIGWINCH`.
+        let _ = pty.signal_foreground(nix::sys::signal::Signal::SIGWINCH);
+        state.pending_reanchor = false;
+        if state.editing() {
+            output
+                .allow_cursor_probe(state.buffer.revision)
+                .map_err(output_error)?;
+            state.need_cpr = true;
+        } else {
+            state.need_cpr = false;
+        }
+    } else {
+        state.need_cpr = false;
+        state.pending_reanchor = state.editing();
+    }
+    Ok(())
 }
 
 pub(super) fn detect_foreground_process(
