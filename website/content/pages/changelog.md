@@ -3,6 +3,33 @@ title: Changelog
 description: Hokan release notes covering completion speed and accuracy, shell integration, and updates.
 ---
 
+## v0.1.3
+
+This release updates dependencies across the Rust crate and documentation site
+and fixes terminal lifecycle, shell integration, safety, CLI, and AI provider
+bugs identified in a full codebase audit.
+
+- Re-anchor the cursor reliably after `SIGCONT`/`SIGWINCH` when terminal
+  dimensions do not change (including Linux), preserve trailing PTY bytes across
+  `EIO`, fix render-gate/decoder/compositor sync edge cases, and prevent
+  narrow-surface and UTF-8 boundary panics.
+- Improve shell integration with Zsh `vicmd` bindings, Bash array
+  `PROMPT_COMMAND` support and `PS1` marker re-assertion, and Fish exit-status
+  preservation across `fish_prompt`.
+- Harden shell lexing (newlines, comments, ANSI-C quotes, wrappers), tighten
+  safety checks (`find -exec`, subshells, `kill` signals, `sh -ec`), and fix
+  wizard `Ctrl-C` handling, rc-block editing, history pruning/import, JSONC
+  depth limits, and doctor/updater checks.
+- Fix ChatGPT Codex OAuth SSE streaming, Gemini Code Assist thought-part
+  filtering and operation URL validation, and Anthropic text-block handling.
+- Update Rust dependencies within Rust 1.96 compatibility (including replacing
+  yanked `serde 1.0.229` with `1.0.230`), upgrade the docs site to `svedocs
+  0.5.0` and SvelteKit 3, and automate Homebrew tap sync on stable releases.
+
+Existing installations can update with `hokan upgrade --channel stable --yes`.
+Restart Hokan to use the new binary.
+[Release downloads](https://github.com/backrunner/hokan/releases/tag/v0.1.3)
+
 ## v0.1.2
 
 Terminal tabs in Cursor, VS Code, and other terminals now show what each

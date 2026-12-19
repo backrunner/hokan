@@ -1,6 +1,6 @@
 ---
 title: Reference
-description: Commands, configuration, and compatibility details for Hokan 0.1.2.
+description: Commands, configuration, and compatibility details for Hokan 0.1.3.
 order: 4
 ---
 
